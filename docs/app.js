@@ -6,7 +6,8 @@
  * are only where the browser forces them:
  *  - storage is localStorage instead of JSON files;
  *  - network goes through a CORS proxy (sc2arcade/ds-rating send no CORS
- *    headers) — configurable in Settings, auto-detected by default;
+ *    headers) — the project's own Cloudflare Worker by default, public
+ *    proxies as fallbacks, user-configurable in Settings;
  *  - no SC2 client API (auto-clear / in-game roster) and no OCR: a web
  *    page can't reach localhost:6119 or screenshot the screen.
  * Pure logic is exported for the node test harness when available.
@@ -34,11 +35,14 @@ const ALERT_PATTERNS = {            // kind -> [[freq Hz, duration ms], ...]
   banned: [[1320, 180], [1320, 180]],
   red: [[660, 250]],
 };
-// Public CORS proxies tried in order when the setting is "auto". The empty
-// prefix is a direct fetch (works if the sites ever send CORS headers).
-// Public proxies come and go / add API keys; a self-hosted Cloudflare
-// Worker (README) is the reliable option.
+// CORS proxies tried in order when the setting is "auto": the project's
+// own Cloudflare Worker first (allowlisted to sc2arcade.com +
+// ds-rating.com), then a direct fetch (the empty prefix; works if the
+// sites ever send CORS headers), then public proxies as fallbacks —
+// those come and go / add API keys. A user-set proxy in Settings
+// overrides this chain entirely.
 const AUTO_PROXIES = [
+  "https://ds-scout-proxy.ace-scouts.workers.dev/?url=",
   "",
   "https://api.allorigins.win/raw?url=",
   "https://api.codetabs.com/v1/proxy?quest=",
@@ -509,6 +513,80 @@ function clearStatusText(scanningOn) {
     : "Cleared.";
 }
 
+// ---------------------------------------------------------------- feed-tag finder
+/* The number sc2arcade lists for a player (their "feed tag") can differ
+ * from their Battle.net BattleTag number, and newcomers sharing the web
+ * version often don't know it. The finder searches the open-lobbies feed
+ * by bare player name and lists the exact feed tag(s) currently sitting
+ * in Direct Strike lobbies, so the user can click theirs. */
+const REGION_NAMES = { 1: "Americas", 2: "Europe", 3: "Asia" };
+function regionName(regionId) {
+  return REGION_NAMES[regionId] || `Region ${regionId ?? "?"}`;
+}
+function finderQueryName(input) {
+  // '<CLAN> YourName#1234' / 'YourName#1234' / ' YourName ' -> 'YourName'.
+  return stripClan(input || "");
+}
+function findFeedTagMatches(items, query, preferredRegionId = DEFAULT_REGION_ID) {
+  // Every Direct Strike lobby player whose name matches the query
+  // (exact name part, case- and clan-tag-insensitive), across all
+  // regions. Each match: {tag, name, handle, regionId, region, lobbyId,
+  // playerCount, others, isHost, seatsTaken, seatsCapacity, context}.
+  // Preferred region first, then fuller lobbies, then tag.
+  const wanted = finderQueryName(query).toLowerCase();
+  if (!wanted) return [];
+  const byKey = new Map();
+  for (const item of items || []) {
+    if (!String((item.map || {}).name || "").toLowerCase()
+        .includes("direct strike")) continue;
+    const slots = (((item.roster || {}).slots) || [])
+      .filter((s) => s.kind === "human" && s.player && s.player.name);
+    const host = item.host || {};
+    for (const s of slots) {
+      const rawName = s.player.name;
+      if (stripClan(rawName).toLowerCase() !== wanted) continue;
+      const handle = s.player.handle || null;
+      const num = /#(\d+)\s*$/.exec(rawName.trim());
+      const tag = stripClan(rawName) + (num ? `#${num[1]}` : "");
+      const regionId = item.regionId ?? null;
+      const others = slots.length - 1;
+      const isHost = Boolean(
+        (handle && host.handle && handle === host.handle) ||
+        (host.name && host.name.toLowerCase() === rawName.toLowerCase()));
+      const seats = item.seats || {};
+      const parts = [];
+      if (isHost) parts.push("host");
+      if (others <= 0) parts.push("alone in a lobby");
+      else if (others === 1) parts.push("in a lobby with 1 other");
+      else parts.push(`in a lobby with ${others} others`);
+      if (seats.taken !== null && seats.taken !== undefined &&
+          seats.capacity) {
+        parts.push(`${seats.taken}/${seats.capacity} seats`);
+      }
+      const match = {
+        tag, name: stripClan(rawName), handle, regionId,
+        region: regionName(regionId),
+        lobbyId: item.id || item.lobbyId || null,
+        playerCount: slots.length, others, isHost,
+        seatsTaken: seats.taken ?? null,
+        seatsCapacity: seats.capacity ?? null,
+        context: parts.join(" · "),
+      };
+      // Same player can appear in a stale + a fresh lobby entry; keep
+      // the fuller lobby's context.
+      const key = handle || `${tag.toLowerCase()}@${regionId}`;
+      const prev = byKey.get(key);
+      if (!prev || match.playerCount > prev.playerCount) {
+        byKey.set(key, match);
+      }
+    }
+  }
+  return [...byKey.values()].sort((a, b) =>
+    ((b.regionId === preferredRegionId) - (a.regionId === preferredRegionId)) ||
+    (b.playerCount - a.playerCount) ||
+    a.tag.localeCompare(b.tag));
+}
+
 // ---------------------------------------------------------------- colors/flags
 function playerColor(p) {
   // green|yellow|red|unknown|banned. Rated: rating band only. Unrated:
@@ -969,27 +1047,30 @@ if (typeof document !== "undefined") {
   // ---------------------------------------------------------- proxy fetch
   // Neither site sends CORS headers, so every request goes through a proxy
   // prefix + URL-encoded target. A user-set prefix is used as-is; "auto"
-  // tries AUTO_PROXIES in order and remembers the one that worked.
+  // tries AUTO_PROXIES in order (project Worker first) and remembers the
+  // one that worked.
   let workingProxy = null;
   try {
-    const saved = JSON.parse(localStorage.getItem("ds-scout:workingProxy"));
+    // Key versioned when the project Worker became the default, so a
+    // remembered public proxy from before doesn't shadow it.
+    const saved = JSON.parse(localStorage.getItem("ds-scout:workingProxy2"));
     if (saved && typeof saved.prefix === "string") workingProxy = saved.prefix;
   } catch { /* none remembered */ }
   function rememberProxy(prefix) {
     workingProxy = prefix;
     try {
-      localStorage.setItem("ds-scout:workingProxy",
+      localStorage.setItem("ds-scout:workingProxy2",
                            JSON.stringify({ prefix }));
     } catch { /* ignore */ }
   }
   function showProxyError(message) {
     const el = $("proxy-error");
     el.innerHTML = "⚠ Couldn't reach sc2arcade / ds-rating through the " +
-      "CORS proxy (" + escapeHtml(message) + "). Public proxies are flaky " +
-      "and can rate-limit or disappear; retrying automatically. For " +
-      "reliability, set your own Cloudflare Worker proxy in " +
-      '<a href="#settings">Settings</a> below (free, ~15 lines — ' +
-      "snippet in the README).";
+      "CORS proxy (" + escapeHtml(message) + "). The project's Worker " +
+      "and the public fallbacks all failed; retrying automatically. " +
+      "Check your connection, or set a custom proxy in " +
+      '<a href="#settings">Settings</a> below (your own free Cloudflare ' +
+      "Worker — snippet in the README).";
     el.hidden = false;
   }
   function hideProxyError() { $("proxy-error").hidden = true; }
@@ -1318,6 +1399,11 @@ if (typeof document !== "undefined") {
     banEntries: $("ban-entries"), banAddName: $("ban-add-name"),
     banAdd: $("ban-add"), banClose: $("ban-close"),
     menu: $("context-menu"),
+    finderOpen: $("finder-open"), finder: $("finder"),
+    finderName: $("finder-name"), finderSearch: $("finder-search"),
+    finderClose: $("finder-close"), finderStatus: $("finder-status"),
+    finderResults: $("finder-results"),
+    tagHint: $("tag-hint"), tagHintFind: $("tag-hint-find"),
   };
   let scanningOn = config.scanning;
   let rosterSource = "none"; // lobby | manual | none
@@ -1328,6 +1414,9 @@ if (typeof document !== "undefined") {
   let lastScanFeedback = null; // {keys:Set, text}
   let selectedKey = null;
   let rowPlayers = new Map();  // key -> {raw, p}
+  let lastFeedItems = null;    // newest lobby-feed items (finder reuses)
+  let lastFeedAt = 0;
+  let noLobbyStreak = 0;       // consecutive scans with a tag, no lobby
   const alertTracker = new AlertTracker(
     selfNameFromBattletag(config.battletag));
 
@@ -1458,11 +1547,15 @@ if (typeof document !== "undefined") {
       config.battletag = tag;
       saveConfig();
       alertTracker.selfName = selfNameFromBattletag(tag).toLowerCase();
+      noLobbyStreak = 0;
+      els.tagHint.hidden = true;
     }
     try {
       const text = await proxyFetch(
         "https://sc2arcade.com/api/v2/lobbies/open", looksLikeJson);
       const items = JSON.parse(text).items || [];
+      lastFeedItems = items;
+      lastFeedAt = Date.now();
       const result = scanLobbyResult(items, config.battletag,
                                      config.region_id);
       const when = new Date().toLocaleTimeString("en-US");
@@ -1470,6 +1563,8 @@ if (typeof document !== "undefined") {
         ? `last scan ${when} — lobby found (${result.player_count} players)`
         : `last scan ${when} — no lobby`);
       if (result.found) {
+        noLobbyStreak = 0;
+        els.tagHint.hidden = true;
         const named = result.named_teams;
         const changed = result.roster_key !== lastRosterKey;
         lastRosterKey = result.roster_key;
@@ -1498,6 +1593,15 @@ if (typeof document !== "undefined") {
         }
       } else {
         lastRosterKey = null;
+        noLobbyStreak += 1;
+        // A full tag that never finds a lobby may be the Battle.net tag
+        // while the feed lists a different number (or the region is
+        // wrong). Hint at the finder, but don't nag: only after a manual
+        // scan, or ~15s of auto-scanning, and never while it's open.
+        if (/#\d+\s*$/.test(tag) && els.finder.hidden &&
+            (manual || noLobbyStreak >= 8)) {
+          els.tagHint.hidden = false;
+        }
         if (manual) {
           lastScanFeedback = null;
           setStatus(scanStatusText(result, config.battletag));
@@ -1586,6 +1690,8 @@ if (typeof document !== "undefined") {
     lastScanFeedback = null;
     rosterSource = "none";
     selectedKey = null;
+    noLobbyStreak = 0;
+    els.tagHint.hidden = true;
     alertTracker.reset();
     setStatus(clearStatusText(scanningOn));
   });
@@ -1595,6 +1701,8 @@ if (typeof document !== "undefined") {
     alertTracker.selfName =
       selfNameFromBattletag(config.battletag).toLowerCase();
     lastRosterKey = null;
+    noLobbyStreak = 0;
+    els.tagHint.hidden = true;
     wake();
   });
   els.manualLookup.addEventListener("click", () => {
@@ -1625,6 +1733,159 @@ if (typeof document !== "undefined") {
     setStatus(config.sound_enabled
       ? "Sound alerts ON — beep on banned player / red teammate arrival."
       : "Sound alerts OFF.");
+  });
+
+  // ---------------------------------------------------------- feed-tag finder
+  let finderTimer = null;
+  let finderBusy = false;
+  let finderSearchedName = null; // name the results/status currently show
+  let finderHadMatches = false;
+  let finderErrored = false;
+  let finderSignature = "";
+  let finderLastFetchAt = 0;
+
+  function renderFinderMatches(matches, name) {
+    const signature = matches.map((m) =>
+      `${m.tag}|${m.regionId}|${m.context}`).join(";");
+    if (signature === finderSignature && finderSearchedName === name) return;
+    finderSignature = signature;
+    finderSearchedName = name;
+    finderHadMatches = matches.length > 0;
+    els.finderResults.innerHTML = "";
+    for (const m of matches) {
+      const li = document.createElement("li");
+      const btn = document.createElement("button");
+      btn.type = "button";
+      const tagSpan = document.createElement("span");
+      tagSpan.className = "tag";
+      tagSpan.textContent = m.tag;
+      const where = document.createElement("span");
+      where.className = "where";
+      where.textContent = ` — ${m.region} · ${m.context}`;
+      btn.append(tagSpan, where);
+      btn.addEventListener("click", () => pickFeedTag(m));
+      li.append(btn);
+      els.finderResults.append(li);
+    }
+    if (matches.length === 1) {
+      els.finderStatus.textContent =
+        "Found you in the feed — click your tag to use it:";
+    } else if (matches.length > 1) {
+      els.finderStatus.textContent =
+        `More than one player named ${name} is in a lobby right now — ` +
+        "click the one that's you (check region and lobby size):";
+    } else {
+      els.finderStatus.textContent =
+        `No Direct Strike lobby player named "${name}" in the feed ` +
+        "right now. The feed only sees open public lobbies: join (or " +
+        "sit in) one, make sure the name matches your in-game name " +
+        "exactly, then search again. This re-checks automatically " +
+        "while the finder is open.";
+    }
+    els.finderSearch.textContent = "Search again";
+  }
+  async function finderSearch(forceFetch) {
+    const name = finderQueryName(els.finderName.value);
+    if (!name) {
+      els.finderStatus.textContent =
+        "Type just your player name (no #number) first.";
+      els.finderName.focus();
+      return;
+    }
+    if (finderBusy) return;
+    finderBusy = true;
+    els.finderSearch.disabled = true;
+    if (finderSearchedName !== name) {
+      els.finderStatus.textContent = `Searching lobbies for ${name}…`;
+    }
+    try {
+      let items = lastFeedItems;
+      // Reuse the watcher's fresh feed copy instead of refetching;
+      // a manual search older than that fetches its own.
+      if (forceFetch || !items || Date.now() - lastFeedAt > 6000) {
+        if (Date.now() - lastFeedAt > 1500 || !items) {
+          const text = await proxyFetch(
+            "https://sc2arcade.com/api/v2/lobbies/open", looksLikeJson);
+          items = JSON.parse(text).items || [];
+          lastFeedItems = items;
+          lastFeedAt = Date.now();
+          finderLastFetchAt = lastFeedAt;
+        }
+      }
+      finderErrored = false;
+      renderFinderMatches(
+        findFeedTagMatches(items, name, config.region_id), name);
+    } catch (e) {
+      finderErrored = true;
+      finderSearchedName = name;
+      els.finderStatus.textContent =
+        `Couldn't reach the lobby feed (${e.message}). ` +
+        "Check the proxy in Settings, then search again.";
+      els.finderSearch.textContent = "Search again";
+    } finally {
+      finderBusy = false;
+      els.finderSearch.disabled = false;
+    }
+  }
+  function finderTick() {
+    if (els.finder.hidden || !finderSearchedName || finderBusy) return;
+    if (lastFeedItems && Date.now() - lastFeedAt <= 6000) {
+      // The watcher polls the feed every 2s anyway; re-match its
+      // newest copy for free (render is a no-op if nothing changed).
+      if (!finderErrored) {
+        renderFinderMatches(findFeedTagMatches(
+          lastFeedItems, finderSearchedName, config.region_id),
+          finderSearchedName);
+      }
+    } else if (!finderHadMatches && !finderErrored &&
+               Date.now() - finderLastFetchAt >= 6000) {
+      // No fresh watcher copy (scanning off, or no tag set yet):
+      // politely refetch every ~6s until found.
+      finderSearch(true);
+    }
+  }
+  function openFinder() {
+    els.finder.hidden = false;
+    els.tagHint.hidden = true;
+    const prefill = finderQueryName(els.tag.value) ||
+      finderQueryName(config.battletag);
+    if (prefill && !els.finderName.value.trim()) {
+      els.finderName.value = prefill;
+    }
+    if (!finderTimer) finderTimer = setInterval(finderTick, 3000);
+    els.finder.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    if (els.finderName.value.trim()) finderSearch(false);
+    else els.finderName.focus();
+  }
+  function closeFinder() {
+    els.finder.hidden = true;
+    if (finderTimer) { clearInterval(finderTimer); finderTimer = null; }
+  }
+  function pickFeedTag(match) {
+    els.tag.value = match.tag;
+    config.battletag = match.tag;
+    if (match.regionId >= 1 && match.regionId <= 3 &&
+        match.regionId !== config.region_id) {
+      config.region_id = match.regionId;
+      els.region.value = String(match.regionId);
+    }
+    saveConfig();
+    alertTracker.selfName =
+      selfNameFromBattletag(match.tag).toLowerCase();
+    lastRosterKey = null;
+    noLobbyStreak = 0;
+    els.tagHint.hidden = true;
+    closeFinder();
+    setStatus(`Feed tag set to ${match.tag} (${match.region}) — ` +
+              "scanning for your lobby…");
+    manualScan();
+  }
+  els.finderOpen.addEventListener("click", openFinder);
+  els.tagHintFind.addEventListener("click", openFinder);
+  els.finderClose.addEventListener("click", closeFinder);
+  els.finderSearch.addEventListener("click", () => finderSearch(true));
+  els.finderName.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") finderSearch(true);
   });
 
   // ---------------------------------------------------------- ban actions
@@ -1773,7 +2034,10 @@ if (typeof document !== "undefined") {
     els.proxy.value = "";
     saveConfig();
     workingProxy = null;
-    try { localStorage.removeItem("ds-scout:workingProxy"); } catch {}
+    try {
+      localStorage.removeItem("ds-scout:workingProxy2");
+      localStorage.removeItem("ds-scout:workingProxy");
+    } catch {}
     setStatus("Proxy set to auto-detect.");
     wake();
   });
@@ -1783,8 +2047,9 @@ if (typeof document !== "undefined") {
   applyScanningUi();
   applySoundUi();
   if (!config.battletag) {
-    setStatus("First run: enter your BattleTag above (Name#1234), " +
-              "then join a public Direct Strike lobby.");
+    setStatus("First run: enter your BattleTag above (Name#1234) — or " +
+              "use “Don't know your feed tag? Find it” while sitting " +
+              "in a lobby — then join a public Direct Strike lobby.");
   } else if (scanningOn) {
     setStatus("Watching for your lobby…");
   } else {
@@ -1801,7 +2066,8 @@ if (typeof module !== "undefined" && module.exports) {
     parseMostPlayedHtml, normalizeSearchResults, rankCandidates,
     recentWinStats, parseGamesHtml, parseProfileHtml, mergeEnrichment,
     findMyLobby, lobbyRoster, namedLobbyTeams, scanLobbyResult,
-    scanStatusText, scanStatusLine, clearStatusText, playerColor,
+    scanStatusText, scanStatusLine, clearStatusText,
+    regionName, finderQueryName, findFeedTagMatches, playerColor,
     playerFlags, verdict, rosterVerdict, estimateStrength, laneMatchups,
     laneText, laneSwapAdvice, lobbyMetrics, formatLobbyMetrics,
     AlertTracker, rosterDisplayRows, AUTO_PROXIES,

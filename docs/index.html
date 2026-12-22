@@ -26,13 +26,42 @@
   </section>
   <p class="hint">Enter your BattleTag (<code>Name#1234</code>) and join a
   <strong>public</strong> Direct Strike lobby. Note: the number sc2arcade lists
-  for you can differ from your Battle.net number — matching falls back to the
-  name part, so either form works. Your tag, ban list, and history are stored
-  only in this browser (localStorage).</p>
+  for you (your "feed tag") can differ from your Battle.net number — matching
+  falls back to the name part, so either form works.
+  <button id="finder-open" type="button" class="linklike">Don't know your
+  feed tag? Find it</button>
+  Your tag, ban list, and history are stored only in this browser
+  (localStorage).</p>
+
+  <section id="finder" class="finder" hidden aria-label="Find your feed tag">
+    <h2>Find your feed tag</h2>
+    <p class="hint">sc2arcade may list you under a different number than
+    your Battle.net BattleTag. Sit in an <strong>open public</strong>
+    Direct Strike lobby, type just your player name (no
+    <code>#number</code>), and search — then click your exact feed tag
+    below to use it.</p>
+    <div class="finder-controls">
+      <label>Player name
+        <input id="finder-name" type="text" size="18" placeholder="YourName"
+               autocomplete="off" spellcheck="false">
+      </label>
+      <button id="finder-search" type="button" class="primary">Search lobbies</button>
+      <button id="finder-close" type="button">Close</button>
+    </div>
+    <p id="finder-status" class="finder-status" role="status"></p>
+    <ul id="finder-results" class="finder-results"></ul>
+  </section>
 
   <p id="scan-status" class="scan-status" role="status"></p>
   <p id="status" class="status" role="status"></p>
   <div id="proxy-error" class="proxy-error" hidden></div>
+  <div id="tag-hint" class="tag-hint" hidden>
+    Still no lobby found. Make sure you're sitting in an <strong>open
+    public</strong> Direct Strike lobby and the region in Settings matches
+    yours. Your feed tag may also differ from your Battle.net tag —
+    <button id="tag-hint-find" type="button" class="linklike">find my
+    feed tag</button> to confirm the exact name/number the feed sees.
+  </div>
 
   <p id="verdict" class="verdict"></p>
   <p id="score" class="score"></p>
@@ -94,15 +123,15 @@
     <p>
       <label>CORS proxy prefix
         <input id="proxy" type="text" size="44" spellcheck="false"
-               placeholder="auto (try known public proxies)">
+               placeholder="auto (project Worker, then public fallbacks)">
       </label>
       <button id="proxy-save" type="button">Save</button>
       <button id="proxy-reset" type="button">Reset to auto</button>
     </p>
     <p class="hint">sc2arcade.com and ds-rating.com don't send CORS headers,
-    so this page must route its requests through a proxy. "Auto" tries a few
-    public proxies in turn; they can be slow, rate-limited, or disappear.
-    The reliable option is your own tiny
+    so this page must route its requests through a proxy. "Auto" uses the
+    project's own Cloudflare Worker first, then public proxies as
+    fallbacks. You can override with your own tiny
     <a href="https://github.com/ace-scouts/ds-teammate-scout#web-version">Cloudflare
     Worker</a> (free tier, ~15 lines — snippet in the README); paste its URL
     here, e.g. <code>https://your-worker.workers.dev/?url=</code>. The target
@@ -133,7 +162,7 @@
   This page only reads public data (sc2arcade's public lobby feed and
   ds-rating's public player pages), rate-limits its requests, and caches
   aggressively — those are small community sites. Requests pass through a
-  CORS proxy (see Settings); a self-hosted worker is the reliable option.
+  CORS proxy (the project's Cloudflare Worker by default; see Settings).
   Stats can be incomplete or stale; use your own judgment in lobbies.</p>
 </footer>
 

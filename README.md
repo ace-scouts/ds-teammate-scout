@@ -55,8 +55,10 @@ to stay in a lobby or leave before the match starts.
    `YourName#1234` placeholder in the BattleTag box with your own tag
    (it's saved to `config.json` next to the app). The number sc2arcade
    lists for you can differ from your Battle.net number; matching falls
-   back to the name part, so either form works. It finds you in a
-   Direct Strike lobby roster. The roster includes team assignments.
+   back to the name part, so either form works. (The web version's
+   **Find it** helper can show your exact feed tag while you're sitting
+   in a lobby.) It finds you in a Direct Strike lobby roster. The roster
+   includes team assignments.
 3. Players are looked up **as they join** (pre-warmed, in parallel), so by
    the time the lobby fills most are already resolved. Each lookup is two
    passes: ds-rating's search endpoint first (rating/winrate/games — enough
@@ -209,17 +211,25 @@ lobby, get the same color-coded roster, lanes, score, verdict, ban list,
 history, and sound alerts. Your tag/ban list/history/cache live in your
 browser's localStorage; nothing is uploaded. Works on a phone, too.
 
+Don't know your tag? The number sc2arcade lists for you (your "feed tag")
+can differ from your Battle.net BattleTag number. While sitting in an open
+public Direct Strike lobby, click **Don't know your feed tag? Find it**,
+type just your player name, and click your exact feed tag from the
+results — it fills in (and sets your region) for you.
+
 Two honest differences from the desktop app:
 
 - **CORS proxy required.** sc2arcade.com and ds-rating.com don't send CORS
   headers, so a web page can't call them directly — requests route through
-  a proxy. Out of the box the page auto-tries a few public proxies
-  (allorigins, codetabs, corsproxy.io); they work until they don't —
-  public proxies get rate-limited, add API keys, or disappear. The
-  reliable option is your own **Cloudflare Worker** (free tier is plenty):
-  create a Worker with the snippet below, deploy it, and paste its URL
+  a proxy. Out of the box the page uses the project's own **Cloudflare
+  Worker** (`ds-scout-proxy.ace-scouts.workers.dev`, allowlisted to
+  sc2arcade.com + ds-rating.com), with a direct fetch and a few public
+  proxies (allorigins, codetabs, corsproxy.io) as fallbacks. If you'd
+  rather run your own Worker (free tier is plenty), create one with the
+  snippet below, deploy it, and paste its URL
   (e.g. `https://your-worker.workers.dev/?url=`) into the page's
-  **Settings → CORS proxy prefix**. The target URL is appended URL-encoded.
+  **Settings → CORS proxy prefix** to override the default. The target
+  URL is appended URL-encoded.
 
   ```js
   export default {
