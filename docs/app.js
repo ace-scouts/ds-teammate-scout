@@ -8,8 +8,9 @@
  *  - network goes through a CORS proxy (sc2arcade/ds-rating send no CORS
  *    headers) — the project's own Cloudflare Worker by default, public
  *    proxies as fallbacks, user-configurable in Settings;
- *  - no SC2 client API (auto-clear / in-game roster) and no OCR: a web
- *    page can't reach localhost:6119 or screenshot the screen.
+ *  - no SC2 client API (auto-clear / in-game roster): a web page can't
+ *    reach localhost:6119. Screen OCR instead uses getDisplayMedia +
+ *    Tesseract.js (lazy CDN load), processed locally in the browser.
  * Pure logic is exported for the node test harness when available.
  */
 
@@ -496,13 +497,110 @@ function namedLobbyTeams(lobby, battletag) {
   }
   return ordered;
 }
-function scanLobbyResult(items, battletag, regionId = DEFAULT_REGION_ID) {
+function parseFeedTimestamp(value) {
+  // ISO-8601 feed timestamp -> epoch ms, or null. Plain epoch numbers
+  // (seconds or ms) also accepted; junk/missing -> null.
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+    return value < 1e12 ? value * 1000 : value;
+  }
+  if (typeof value !== "string" || !value.trim()) return null;
+  const ms = Date.parse(value.trim());
+  return Number.isFinite(ms) ? ms : null;
+}
+function feedObservedAt(payload, regionId = DEFAULT_REGION_ID) {
+  // Snapshot time (epoch ms) for the configured region: sc2arcade's
+  // own clients poll Battle.net on a ~30-50s cycle, so the feed is
+  // routinely tens of seconds old. Prefers regions[<id>].observedAt
+  // (regions refresh independently), falls back to top-level.
+  if (!payload || typeof payload !== "object") return null;
+  if (regionId && payload.regions && typeof payload.regions === "object") {
+    const entry = payload.regions[String(regionId)] ??
+      payload.regions[regionId];
+    if (entry && typeof entry === "object") {
+      const stamp = parseFeedTimestamp(entry.observedAt);
+      if (stamp !== null) return stamp;
+    }
+  }
+  return parseFeedTimestamp(payload.observedAt);
+}
+function formatFeedAge(observedMs, nowMs = Date.now()) {
+  // 'feed 40s old' / 'feed 2m 05s old', or null when unknown.
+  // Clock skew (observedAt slightly in the future) clamps to 0s.
+  if (observedMs === null || observedMs === undefined) return null;
+  const age = Math.max(0, Math.floor((nowMs - observedMs) / 1000));
+  if (age < 60) return `feed ${age}s old`;
+  return `feed ${Math.floor(age / 60)}m ` +
+    `${String(age % 60).padStart(2, "0")}s old`;
+}
+class FeedPollScheduler {
+  /* Align idle polling to sc2arcade's refresh cycle. Their snapshot
+   * (observedAt) only advances every ~30-50s; between refreshes the
+   * feed content is identical, so polling every 2s while no lobby is
+   * found is pure waste — and a lobby created just after their
+   * snapshot can't appear until the next one anyway.
+   * Design (mirrors desktop):
+   * - Learn the period from deltas between successive distinct
+   *   observedAt values (EMA, clamped 10-90s; a delta that looks like
+   *   a multiple of the estimate — we slept through a refresh — is
+   *   divided back down).
+   * - In a lobby: keep the normal 2s cadence (roster filling is
+   *   time-critical and each poll may catch their refresh).
+   * - No lobby + known period: sleep until predicted refresh
+   *   (observedAt + period + epsilon), capped, since nothing can
+   *   change before then. Overdue refresh -> back to 2s until it
+   *   advances.
+   * - No estimate yet / no timestamps: normal 2s cadence.
+   * Manual scans always fetch immediately. Request rate never
+   * exceeds the old 2s polling; idle drops to ~1 poll per cycle.
+   * Times are epoch seconds. */
+  static MIN_PERIOD = 10;
+  static MAX_PERIOD = 90;
+  static EPSILON = 1;        // land just after their snapshot
+  static MAX_IDLE_WAIT = 60; // safety cap vs a bad period estimate
+  constructor(baseDelay = LOBBY_POLL_SECONDS) {
+    this.baseDelay = baseDelay;
+    this.lastObservedAt = null;
+    this.period = null;
+  }
+  observe(observedAt) {
+    if (observedAt === null || observedAt === undefined) return;
+    if (this.lastObservedAt !== null && observedAt > this.lastObservedAt) {
+      let delta = observedAt - this.lastObservedAt;
+      if (this.period && delta > 1.6 * this.period) {
+        delta = delta / Math.max(1, Math.round(delta / this.period));
+      }
+      if (delta >= 3 && delta <= 180) {
+        delta = Math.min(FeedPollScheduler.MAX_PERIOD,
+                         Math.max(FeedPollScheduler.MIN_PERIOD, delta));
+        this.period = this.period === null
+          ? delta : 0.5 * this.period + 0.5 * delta;
+      }
+    }
+    if (this.lastObservedAt === null || observedAt > this.lastObservedAt) {
+      this.lastObservedAt = observedAt;
+    }
+  }
+  nextDelay(now, inLobby = false) {
+    if (inLobby || this.period === null || this.lastObservedAt === null) {
+      return this.baseDelay;
+    }
+    const predicted = this.lastObservedAt + this.period +
+      FeedPollScheduler.EPSILON;
+    const wait = predicted - now;
+    if (wait <= 0) return this.baseDelay; // overdue: cycle slipped
+    return Math.min(Math.max(wait, 1), FeedPollScheduler.MAX_IDLE_WAIT);
+  }
+}
+function scanLobbyResult(items, battletag, regionId = DEFAULT_REGION_ID,
+                         feedPayload = null) {
   // One lobby-feed scan result from already-fetched feed items.
   const lobby = findMyLobby(items, battletag, regionId);
+  const feed_observed_at = feedObservedAt(feedPayload, regionId);
   if (!lobby) {
     return { found: false, named_teams: null, roster_key: null,
              player_count: 0, map_name: null, lobby_id: null,
-             seats_taken: null, seats_capacity: null };
+             seats_taken: null, seats_capacity: null,
+             feed_observed_at };
   }
   const teams = lobbyRoster(lobby);
   const seats = lobby.seats || {};
@@ -514,7 +612,8 @@ function scanLobbyResult(items, battletag, regionId = DEFAULT_REGION_ID) {
            map_name: (lobby.map || {}).name || null,
            lobby_id: lobby.id || lobby.lobbyId || null,
            seats_taken: seats.taken ?? null,
-           seats_capacity: seats.capacity ?? null };
+           seats_capacity: seats.capacity ?? null,
+           feed_observed_at };
 }
 function scanStatusText(result, battletag, when = null) {
   if (when === null) when = new Date().toLocaleTimeString("en-US");
@@ -527,11 +626,12 @@ function scanStatusText(result, battletag, when = null) {
   }
   return `Scanned ${when} — no public lobby with ${battletag} right now.`;
 }
-function scanStatusLine(on, lastSummary = null) {
+function scanStatusLine(on, lastSummary = null, feedAge = null) {
   const state = on
     ? `● Auto-scanning ON (every ${LOBBY_POLL_SECONDS}s)`
     : "○ Auto-scanning OFF (manual scan still works)";
-  return `${state} · ${lastSummary || "no scan yet"}`;
+  const line = `${state} · ${lastSummary || "no scan yet"}`;
+  return feedAge ? `${line} · ${feedAge}` : line;
 }
 function clearStatusText(scanningOn) {
   return scanningOn
@@ -611,6 +711,102 @@ function findFeedTagMatches(items, query, preferredRegionId = DEFAULT_REGION_ID)
     ((b.regionId === preferredRegionId) - (a.regionId === preferredRegionId)) ||
     (b.playerCount - a.playerCount) ||
     a.tag.localeCompare(b.tag));
+}
+
+// ---------------------------------------------------------------- OCR names
+/* Candidate player names from raw OCR text (lobby screenshot).
+ * Port of extract_names_from_ocr / extract_teams_from_ocr in
+ * ds_scout.py — keep the two in sync. Handles the real lobby layout:
+ * "Name(Host)", clan tag on the line under the name, a race word
+ * trailing the name, EMPTY slots and tab/button chrome filtered.
+ * Dedupe is by clan-stripped name, case-insensitive, first occurrence
+ * wins (a later clan-tagged form upgrades a bare entry in place). */
+const OCR_STOPWORDS = new Set([
+  "direct", "strike", "team", "open", "closed", "ready", "lobby", "host",
+  "player", "players", "observer", "observers", "start", "game", "custom",
+  "arcade", "variant", "speed", "faster", "normal", "invite", "leave",
+  "terran", "zerg", "protoss", "random", "race", "color", "handicap",
+  "empty", "campaign", "versus", "collection", "collections", "waiting",
+  "public", "quit", "create", "auto", "join", "map", "info", "melee",
+  "ladder", "chat", "menu", "play", "watch", "replay", "profile",
+  "settings", "friends", "group",
+]);
+const OCR_RACE_WORDS = new Set(["terran", "zerg", "protoss", "random"]);
+function extractOcrGroups(text) {
+  // Names grouped by "Team N" header, in reading order; one group
+  // when no header is present.
+  const groups = [[]];
+  const seen = new Map(); // name key -> [group index, position]
+  let pendingClanFor = null;
+  const add = (name) => {
+    const key = stripClan(name).toLowerCase();
+    if (seen.has(key)) {
+      const [gi, pos] = seen.get(key);
+      if (name.includes("<") && !groups[gi][pos].includes("<")) {
+        groups[gi][pos] = name; // upgrade bare -> clan form
+      }
+      return key;
+    }
+    seen.set(key, [groups.length - 1, groups[groups.length - 1].length]);
+    groups[groups.length - 1].push(name);
+    return key;
+  };
+  for (const rawLine of String(text || "").split(/\r?\n/)) {
+    let line = rawLine.replace(/^[\s|[\]{}]+|[\s|[\]{}]+$/g, "");
+    if (!line) continue;
+    if (/^team\s*[12]\s*[:.]?$/i.test(line)) {
+      if (groups[groups.length - 1].length) groups.push([]);
+      pendingClanFor = null;
+      continue;
+    }
+    let m = /^<([^>]{1,12})>$/.exec(line);
+    if (m) { // clan tag alone: sits under the name in the lobby UI
+      if (pendingClanFor && seen.has(pendingClanFor)) {
+        const [gi, pos] = seen.get(pendingClanFor);
+        if (!groups[gi][pos].includes("<")) {
+          groups[gi][pos] = `<${m[1]}> ${groups[gi][pos]}`;
+        }
+      }
+      pendingClanFor = null;
+      continue;
+    }
+    line = line.replace(/\s*\(\s*host\s*\)\s*$/i, "");
+    let added = null;
+    for (const bm of line.matchAll(/([A-Za-z][A-Za-z0-9_]{2,})#\d{3,}/g)) {
+      added = add(bm[1]);
+    }
+    if (added) { pendingClanFor = added; continue; }
+    m = /^<([^>]{1,12})>\s*([A-Za-z][A-Za-z0-9_]{2,})(?:\s+([A-Za-z]+))?$/
+      .exec(line);
+    if (m && (m[3] === undefined ||
+              OCR_RACE_WORDS.has(m[3].toLowerCase()))) {
+      pendingClanFor = add(`<${m[1]}> ${m[2]}`);
+      continue;
+    }
+    m = /^([A-Za-z][A-Za-z0-9_]{2,15})(?:\s+([A-Za-z]+))?$/.exec(line);
+    if (m && !OCR_STOPWORDS.has(m[1].toLowerCase()) &&
+        (m[2] === undefined || OCR_RACE_WORDS.has(m[2].toLowerCase()))) {
+      pendingClanFor = add(m[1]);
+      continue;
+    }
+    pendingClanFor = null;
+  }
+  return groups.filter((g) => g.length);
+}
+function extractNamesFromOcr(text) {
+  return extractOcrGroups(text).flat().slice(0, 12);
+}
+function extractTeamsFromOcr(text) {
+  // [team1, team2] when both team headers had names under them, else
+  // null (caller falls back to a flat list; user splits by hand).
+  // Last two groups: stray candidates above the first header (window
+  // chrome OCR) form a leading group that isn't a team.
+  const groups = extractOcrGroups(text);
+  if (groups.length >= 2) {
+    return [groups[groups.length - 2].slice(0, 6),
+            groups[groups.length - 1].slice(0, 6)];
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------- colors/flags
@@ -1444,6 +1640,7 @@ if (typeof document !== "undefined") {
     banSelected: $("ban-selected"), banOpen: $("ban-list-open"),
     sound: $("sound-toggle"), manual: $("manual-names"),
     manualLookup: $("manual-lookup"), region: $("region"),
+    screenScan: $("screen-scan"), screenScanHint: $("screen-scan-hint"),
     proxy: $("proxy"), proxySave: $("proxy-save"),
     proxyReset: $("proxy-reset"), banDialog: $("ban-dialog"),
     banEntries: $("ban-entries"), banAddName: $("ban-add-name"),
@@ -1466,18 +1663,32 @@ if (typeof document !== "undefined") {
   let rowPlayers = new Map();  // key -> {raw, p}
   let lastFeedItems = null;    // newest lobby-feed items (finder reuses)
   let lastFeedAt = 0;
+  let lastFeedObservedAt = null; // feed snapshot time, epoch ms
+  const feedScheduler = new FeedPollScheduler();
   let noLobbyStreak = 0;       // consecutive scans with a tag, no lobby
   const alertTracker = new AlertTracker(
     selfNameFromBattletag(config.battletag));
 
   const setStatus = (text) => { els.status.textContent = text; };
   function refreshScanStatus() {
-    els.scanStatus.textContent = scanStatusLine(scanningOn, lastScanSummary);
+    els.scanStatus.textContent = scanStatusLine(
+      scanningOn, lastScanSummary, formatFeedAge(lastFeedObservedAt));
   }
   function noteScan(summary) {
     lastScanSummary = summary;
     refreshScanStatus();
   }
+  function noteFeedPayload(payload) {
+    // Every feed fetch (watcher + finder) feeds the age indicator and
+    // the poll scheduler, whoever fetched it.
+    lastFeedObservedAt = feedObservedAt(payload, config.region_id);
+    feedScheduler.observe(
+      lastFeedObservedAt === null ? null : lastFeedObservedAt / 1000);
+    refreshScanStatus();
+  }
+  // Keep the age counting up between polls (idle polls may be ~a
+  // refresh cycle apart). Cheap: one text update per second.
+  setInterval(refreshScanStatus, 1000);
 
   const roster = new RosterScout(render);
   function render(entries) {
@@ -1603,11 +1814,13 @@ if (typeof document !== "undefined") {
     try {
       const text = await proxyFetch(
         "https://sc2arcade.com/api/v2/lobbies/open", looksLikeJson);
-      const items = JSON.parse(text).items || [];
+      const payload = JSON.parse(text);
+      const items = payload.items || [];
       lastFeedItems = items;
       lastFeedAt = Date.now();
+      noteFeedPayload(payload);
       const result = scanLobbyResult(items, config.battletag,
-                                     config.region_id);
+                                     config.region_id, payload);
       const when = new Date().toLocaleTimeString("en-US");
       noteScan(result.found
         ? `last scan ${when} — lobby found (${result.player_count} players)`
@@ -1682,8 +1895,12 @@ if (typeof document !== "undefined") {
       const manual = manualRequested;
       manualRequested = false;
       const outcome = await runScan(manual);
-      if (outcome === true) delay = LOBBY_POLL_SECONDS;
-      else {
+      if (outcome === true) {
+        // In a lobby: normal 2s cadence. Idle: align to sc2arcade's
+        // refresh cycle (feed content cannot change between their
+        // snapshots). Manual scans wake this sleep immediately.
+        delay = feedScheduler.nextDelay(Date.now() / 1000, wasInLobby);
+      } else {
         delay = Math.min(LOBBY_POLL_MAX_SECONDS, delay * 2);
         if (!manual) {
           setStatus(`Lobby feed error: ${outcome.message} ` +
@@ -1755,7 +1972,7 @@ if (typeof document !== "undefined") {
     els.tagHint.hidden = true;
     wake();
   });
-  els.manualLookup.addEventListener("click", () => {
+  function lookupManualNames() {
     const blocks = els.manual.value.split(/\n[ \t]*\n/)
       .map((b) => b.trim()).filter(Boolean);
     const teams = {};
@@ -1769,7 +1986,203 @@ if (typeof document !== "undefined") {
       rosterSource = "manual";
       setStatus("Looking up…");
       roster.setRoster(teams);
+      return true;
     }
+    return false;
+  }
+  els.manualLookup.addEventListener("click", lookupManualNames);
+
+  // ---------------------------------------------------------- screen scan
+  /* Screenshot OCR: the feed-lag killer. The sc2arcade snapshot can
+   * be ~30-50s old, but your own lobby screen is instant — including
+   * when you host, and in private lobbies the feed never sees.
+   * getDisplayMedia grabs ONE frame from the window/tab/screen you
+   * pick, the track stops immediately, and Tesseract.js OCRs the
+   * frame locally: the screenshot never leaves this browser.
+   * Tesseract.js loads lazily from CDN on first use only, so the
+   * page itself stays light. Paste/drop of a screenshot image runs
+   * the same OCR path. */
+  const TESSERACT_CDN =
+    "https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js";
+  let tesseractWorkerPromise = null;
+  let screenScanBusy = false;
+
+  function loadTesseract() {
+    if (window.Tesseract) return Promise.resolve(window.Tesseract);
+    return new Promise((resolve, reject) => {
+      const script = document.createElement("script");
+      script.src = TESSERACT_CDN;
+      script.onload = () => window.Tesseract
+        ? resolve(window.Tesseract)
+        : reject(new Error("OCR engine loaded but unavailable"));
+      script.onerror = () =>
+        reject(new Error("couldn't load the OCR engine from CDN"));
+      document.head.append(script);
+    });
+  }
+  async function ocrCanvas(canvas) {
+    const Tesseract = await loadTesseract();
+    const logger = (m) => {
+      if (m && m.status === "recognizing text" &&
+          typeof m.progress === "number") {
+        setStatus(`📷 Reading names… ${Math.round(m.progress * 100)}%`);
+      }
+    };
+    if (!tesseractWorkerPromise) {
+      tesseractWorkerPromise = (async () => {
+        const worker = await Tesseract.createWorker("eng", 1, { logger });
+        // Sparse-text mode: lobby UI text is scattered, not a document.
+        await worker.setParameters({ tessedit_pageseg_mode: "11" });
+        return worker;
+      })().catch((e) => { tesseractWorkerPromise = null; throw e; });
+    }
+    const worker = await tesseractWorkerPromise;
+    const { data } = await worker.recognize(canvas);
+    return (data && data.text) || "";
+  }
+  function applyOcrText(text) {
+    const names = extractNamesFromOcr(text);
+    if (!names.length) {
+      setStatus("📷 No candidate names found in that image — make " +
+                "sure the lobby roster is visible, or type names " +
+                "in the manual box.");
+      return;
+    }
+    const teams = extractTeamsFromOcr(text);
+    if (teams) {
+      // Orient: the block containing your name is Your team. If your
+      // name wasn't read, first block is assumed yours (fixable in
+      // the manual box).
+      const selfName = stripClan(els.tag.value).toLowerCase();
+      const inBlock = (block) => block.some(
+        (n) => stripClan(n).toLowerCase() === selfName);
+      const ordered = selfName && inBlock(teams[1]) && !inBlock(teams[0])
+        ? [teams[1], teams[0]] : teams;
+      els.manual.value = ordered[0].join("\n") + "\n\n" +
+        ordered[1].join("\n");
+      lookupManualNames();
+      setStatus(`📷 OCR found ${names.length} names, teams split — ` +
+                "looking up. Fix any misreads in the manual box and " +
+                "re-look-up.");
+    } else {
+      // No team headers read: don't guess the split (everyone would
+      // render as your team). Fill the box and let the user split.
+      els.manual.value = names.join("\n");
+      setStatus(`📷 OCR found ${names.length} names but couldn't ` +
+                "read the team split — add a blank line between " +
+                "teams in the manual box, then Look up.");
+    }
+    els.manual.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+  async function ocrImageBlob(blob) {
+    if (screenScanBusy) return;
+    screenScanBusy = true;
+    els.screenScan.disabled = true;
+    try {
+      setStatus("📷 Loading OCR engine (first use only)…");
+      const bitmap = await createImageBitmap(blob);
+      const canvas = document.createElement("canvas");
+      canvas.width = bitmap.width;
+      canvas.height = bitmap.height;
+      canvas.getContext("2d").drawImage(bitmap, 0, 0);
+      if (bitmap.close) bitmap.close();
+      applyOcrText(await ocrCanvas(canvas));
+    } catch (e) {
+      setStatus(`📷 Screen scan failed (${e.message}). ` +
+                "Manual name entry below still works.");
+    } finally {
+      screenScanBusy = false;
+      els.screenScan.disabled = false;
+    }
+  }
+  async function scanScreen() {
+    if (screenScanBusy) return;
+    if (!navigator.mediaDevices ||
+        !navigator.mediaDevices.getDisplayMedia) {
+      setStatus("📷 Screen capture isn't available in this browser " +
+                "(needs HTTPS + a desktop browser). Paste or drop " +
+                "a screenshot instead, or use manual names.");
+      return;
+    }
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getDisplayMedia({
+        video: { frameRate: 5 }, audio: false,
+      });
+    } catch (e) {
+      // Cancelling the picker is not an error.
+      setStatus(e && (e.name === "NotAllowedError" ||
+                      e.name === "AbortError")
+        ? "📷 Screen scan cancelled."
+        : `📷 Screen capture failed (${e.message}). ` +
+          "Paste/drop a screenshot or use manual names.");
+      return;
+    }
+    screenScanBusy = true;
+    els.screenScan.disabled = true;
+    try {
+      setStatus("📷 Grabbing one frame…");
+      const video = document.createElement("video");
+      video.muted = true;
+      video.srcObject = stream;
+      await video.play();
+      // Wait for an actual frame before drawing.
+      if (video.requestVideoFrameCallback) {
+        await new Promise((resolve) =>
+          video.requestVideoFrameCallback(resolve));
+      } else {
+        await new Promise((resolve) => setTimeout(resolve, 300));
+      }
+      const canvas = document.createElement("canvas");
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      canvas.getContext("2d").drawImage(video, 0, 0);
+      video.srcObject = null;
+      // One frame only: stop sharing before OCR even starts.
+      stream.getTracks().forEach((track) => track.stop());
+      setStatus("📷 Loading OCR engine (first use only)…");
+      applyOcrText(await ocrCanvas(canvas));
+    } catch (e) {
+      setStatus(`📷 Screen scan failed (${e.message}). ` +
+                "Manual name entry below still works.");
+    } finally {
+      stream.getTracks().forEach((track) => track.stop());
+      screenScanBusy = false;
+      els.screenScan.disabled = false;
+    }
+  }
+  els.screenScan.addEventListener("click", scanScreen);
+  if (!navigator.mediaDevices ||
+      !navigator.mediaDevices.getDisplayMedia) {
+    els.screenScan.disabled = true;
+    els.screenScanHint.textContent =
+      "Screen capture needs HTTPS and a desktop browser, so the " +
+      "button is disabled here — but you can still paste or drop a " +
+      "lobby screenshot onto this page, or type names manually. " +
+      "OCR runs locally; the image never leaves your browser.";
+  }
+  // Paste / drop a screenshot anywhere on the page: same OCR path.
+  // Only image payloads are intercepted; text paste is untouched.
+  document.addEventListener("paste", (e) => {
+    const item = [...((e.clipboardData || {}).items || [])]
+      .find((i) => i.type && i.type.startsWith("image/"));
+    if (!item) return;
+    e.preventDefault();
+    const blob = item.getAsFile();
+    if (blob) ocrImageBlob(blob);
+  });
+  document.addEventListener("dragover", (e) => {
+    if ([...((e.dataTransfer || {}).items || [])]
+        .some((i) => i.kind === "file")) {
+      e.preventDefault();
+    }
+  });
+  document.addEventListener("drop", (e) => {
+    const file = [...((e.dataTransfer || {}).files || [])]
+      .find((f) => f.type && f.type.startsWith("image/"));
+    if (!file) return;
+    e.preventDefault();
+    ocrImageBlob(file);
   });
   function applySoundUi() {
     els.sound.textContent = config.sound_enabled
@@ -1856,9 +2269,11 @@ if (typeof document !== "undefined") {
         if (Date.now() - lastFeedAt > 1500 || !items) {
           const text = await proxyFetch(
             "https://sc2arcade.com/api/v2/lobbies/open", looksLikeJson);
-          items = JSON.parse(text).items || [];
+          const payload = JSON.parse(text);
+          items = payload.items || [];
           lastFeedItems = items;
           lastFeedAt = Date.now();
+          noteFeedPayload(payload);
           finderLastFetchAt = lastFeedAt;
         }
       }
@@ -1918,6 +2333,9 @@ if (typeof document !== "undefined") {
         match.regionId !== config.region_id) {
       config.region_id = match.regionId;
       els.region.value = String(match.regionId);
+      lastFeedObservedAt = null; // new region, new snapshot clock
+      feedScheduler.lastObservedAt = null;
+      feedScheduler.period = null;
     }
     saveConfig();
     alertTracker.selfName =
@@ -2067,6 +2485,11 @@ if (typeof document !== "undefined") {
     config.region_id = parseInt(els.region.value, 10);
     saveConfig();
     lastRosterKey = null;
+    // Different region = different snapshot clock; relearn the cycle.
+    lastFeedObservedAt = null;
+    feedScheduler.lastObservedAt = null;
+    feedScheduler.period = null;
+    refreshScanStatus();
     wake();
   });
   els.proxy.value = config.proxy;
@@ -2117,6 +2540,8 @@ if (typeof module !== "undefined" && module.exports) {
     recentWinStats, parseGamesHtml, parseProfileHtml, mergeEnrichment,
     findMyLobby, lobbyRoster, namedLobbyTeams, scanLobbyResult,
     scanStatusText, scanStatusLine, clearStatusText,
+    parseFeedTimestamp, feedObservedAt, formatFeedAge, FeedPollScheduler,
+    extractNamesFromOcr, extractTeamsFromOcr, OCR_STOPWORDS,
     regionName, finderQueryName, findFeedTagMatches, playerColor,
     playerFlags, verdict, rosterVerdict, estimateStrength, laneMatchups,
     laneText, laneSwapAdvice, lobbyMetrics, formatLobbyMetrics,

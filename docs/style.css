@@ -155,6 +155,8 @@ td.flags { white-space: normal; min-width: 180px; font-size: 13px; }
 .ban-controls { display: flex; flex-wrap: wrap; gap: 8px; }
 .manual label { display: block; margin-bottom: 6px; }
 .manual textarea { width: 100%; margin-bottom: 8px; }
+.manual button { margin-right: 6px; }
+.manual .hint { margin: 8px 0 0; }
 .settings summary { cursor: pointer; font-weight: 700; }
 .settings input[type="text"] { max-width: 100%; }
 dialog {

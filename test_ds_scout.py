@@ -118,6 +118,40 @@ names = ds.extract_names_from_ocr(ocr_text)
 assert "<CLAN> You" in names and "Weakling" in names, names
 assert "StrongFoe" in names and "MidPlayer" in names, names
 assert "Direct" not in names and "Ready" not in names, names
+assert ds.extract_teams_from_ocr(ocr_text) == [
+    ["<CLAN> You", "Weakling"], ["StrongFoe", "MidPlayer"]]
+# real lobby layout: (Host) suffix, clan under name, race trailing,
+# EMPTY slots and tab/button chrome filtered
+lobby_ocr = """CAMPAIGN
+CO-OP
+VERSUS
+CUSTOM
+Direct Strike
+Team 1
+AlphaHost(Host)
+Random
+Bravo
+<DarkP>
+Zerg
+You
+<CLAN>
+Protoss
+Team 2
+Charlie Terran
+EMPTY
+EMPTY
+WAITING FOR HOST
+MAKE PUBLIC
+QUIT
+"""
+assert ds.extract_teams_from_ocr(lobby_ocr) == [
+    ["AlphaHost", "<DarkP> Bravo", "<CLAN> You"], ["Charlie"]], \
+    ds.extract_teams_from_ocr(lobby_ocr)
+# no team headers -> flat list only, no invented split
+assert ds.extract_teams_from_ocr("Alpha\nBravo\n") is None
+assert ds.extract_names_from_ocr("Alpha\nBravo\n") == ["Alpha", "Bravo"]
+# dedupe is clan/case-insensitive; clan form upgrades a bare entry
+assert ds.extract_names_from_ocr("bravo\n<CLAN> Bravo\n") == ["<CLAN> Bravo"]
 
 # --- fast-path merge: search data wins, enrichment fills the rest ---
 fast = {"name": "Weakling", "rating": 1800, "winrate": "35%", "games": 400,
@@ -528,6 +562,76 @@ assert ds.scan_status_text(miss, "You#1234", when="1:05:12 AM") == \
     "Scanned 1:05:12 AM — no public lobby with You#1234 right now."
 # name-part fallback works through the scan path too (You#5678)
 assert ds.scan_lobby_once("You#5678", fetch=lambda: [lobby])["found"]
+
+# --- feed age: observedAt parsing, region preference, formatting ---
+feed_payload = {
+    "items": [lobby],
+    "observedAt": "2026-12-22T09:06:20.453Z",
+    "regions": {"1": {"observedAt": "2026-12-22T09:05:40Z"},
+                "2": {"observedAt": "2026-12-22T09:06:24.860+00:00"}},
+}
+scan2 = ds.scan_lobby_once("You#1234", region_id=1,
+                           fetch=lambda: feed_payload)
+assert scan2["found"] and scan2["feed_observed_at"] == \
+    ds.parse_feed_timestamp("2026-12-22T09:05:40Z"), scan2
+assert ds.feed_observed_at(feed_payload, 2) == \
+    ds.parse_feed_timestamp("2026-12-22T09:06:24.860Z")
+# unknown region / region 0 (any) falls back to top-level stamp
+assert ds.feed_observed_at(feed_payload, 3) == \
+    ds.parse_feed_timestamp("2026-12-22T09:06:20.453Z")
+assert ds.feed_observed_at(feed_payload, 0) == \
+    ds.parse_feed_timestamp("2026-12-22T09:06:20.453Z")
+# missing / junk timestamps -> None, age omitted
+assert ds.feed_observed_at({"items": []}, 1) is None
+assert ds.feed_observed_at({"observedAt": "not a date"}, 1) is None
+assert ds.feed_observed_at(None, 1) is None
+assert ds.parse_feed_timestamp("") is None
+assert ds.parse_feed_timestamp(None) is None
+base = ds.parse_feed_timestamp("2026-12-22T09:00:00Z")
+assert ds.format_feed_age(base, now=base + 40) == "feed 40s old"
+assert ds.format_feed_age(base, now=base + 125) == "feed 2m 05s old"
+assert ds.format_feed_age(base, now=base - 5) == "feed 0s old"  # skew
+assert ds.format_feed_age(None, now=base) is None
+assert ds.scan_status_line(True, "last scan 1:00:00 AM — no lobby",
+                           "feed 40s old").endswith(
+    "last scan 1:00:00 AM — no lobby · feed 40s old")
+assert "feed" not in ds.scan_status_line(True, "last scan x")
+
+# --- poll scheduler: learn period, align idle polls, never slow lobby ---
+sched = ds.FeedPollScheduler()
+assert sched.next_delay(1000, in_lobby=False) == 2  # nothing learned yet
+sched.observe(1000)
+assert sched.next_delay(1000, in_lobby=False) == 2  # one sample, no period
+sched.observe(1040)  # 40s period learned
+assert sched.period == 40
+# idle just after a refresh: wait until predicted next + epsilon
+assert sched.next_delay(1040, in_lobby=False) == 41
+assert sched.next_delay(1070, in_lobby=False) == 11
+# in a lobby: always the responsive 2s cadence
+assert sched.next_delay(1040, in_lobby=True) == 2
+# overdue refresh (cycle slipped): back to 2s until it advances
+assert sched.next_delay(1090, in_lobby=False) == 2
+sched.observe(1082)  # delta 42 -> EMA period 41
+assert sched.period == 41
+assert sched.next_delay(1082, in_lobby=False) == 42
+# slept through a refresh: delta is a multiple, not a longer period
+sched.observe(1082 + 82)
+assert abs(sched.period - 41) < 1, sched.period
+# junk / missing / stale observations never break the estimate
+sched.observe(None)
+sched.observe(500)  # older stamp ignored
+assert sched.last_observed_at == 1082 + 82
+# period clamps to sane bounds
+fast = ds.FeedPollScheduler()
+fast.observe(0); fast.observe(4)   # delta < 3 ignored? 4 -> clamped to 10
+assert fast.period == 10
+slow = ds.FeedPollScheduler()
+slow.observe(0); slow.observe(500)  # huge first delta ignored (>180)
+assert slow.period is None
+slow.observe(560)  # delta 60 from 500
+assert slow.period == 60
+# idle wait is capped even with a long period
+assert slow.next_delay(560, in_lobby=False) == 60  # 61 capped at 60
 
 # --- client API: no team data -> cross-reference or teams-unknown ---
 # Real /game payload shape: id/name/type/race/result, NO team field.

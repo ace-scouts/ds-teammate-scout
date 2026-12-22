@@ -747,9 +747,149 @@ class Scout:
 
 
 # ---------------------------------------------------------------- lobby feed
-def fetch_open_lobbies():
+def fetch_open_lobbies_payload():
+    """Whole open-lobbies feed payload: items + observedAt timestamps.
+
+    The timestamps matter: sc2arcade's own clients poll Battle.net on a
+    ~30-50s cycle, so the feed snapshot is routinely tens of seconds
+    old. observedAt (top level, and per-region under "regions") says
+    when their snapshot was taken — the UI shows that age honestly and
+    the watcher aligns idle polling to their refresh cycle.
+    """
     data = json.loads(http_get("https://sc2arcade.com/api/v2/lobbies/open"))
-    return data.get("items", [])
+    return data if isinstance(data, dict) else {"items": []}
+
+
+def fetch_open_lobbies():
+    return fetch_open_lobbies_payload().get("items", [])
+
+
+def parse_feed_timestamp(value):
+    """ISO-8601 feed timestamp -> epoch seconds (float), or None.
+
+    Accepts the feed's "...Z" form (with or without fractional
+    seconds / explicit offset) and plain epoch numbers. Anything
+    missing or unparseable is None — callers omit the age then.
+    """
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value) if value > 0 else None
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        moment = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=datetime.timezone.utc)
+    return moment.timestamp()
+
+
+def feed_observed_at(payload, region_id=DEFAULT_REGION_ID):
+    """Snapshot time (epoch seconds) for the configured region.
+
+    Prefers regions[<id>].observedAt (regions refresh independently);
+    falls back to the top-level observedAt. None when neither parses.
+    region_id 0/None ("any") uses the top-level stamp.
+    """
+    if not isinstance(payload, dict):
+        return None
+    if region_id:
+        regions = payload.get("regions")
+        if isinstance(regions, dict):
+            entry = regions.get(str(region_id))
+            if entry is None:
+                entry = regions.get(region_id)
+            if isinstance(entry, dict):
+                stamp = parse_feed_timestamp(entry.get("observedAt"))
+                if stamp is not None:
+                    return stamp
+    return parse_feed_timestamp(payload.get("observedAt"))
+
+
+def format_feed_age(observed_at, now=None):
+    """'feed 40s old' / 'feed 2m 05s old', or None when unknown.
+
+    Clock skew (observedAt slightly in the future) clamps to 0s.
+    """
+    if observed_at is None:
+        return None
+    if now is None:
+        now = time.time()
+    age = max(0, int(now - observed_at))
+    if age < 60:
+        return f"feed {age}s old"
+    return f"feed {age // 60}m {age % 60:02d}s old"
+
+
+class FeedPollScheduler:
+    """Align idle polling to sc2arcade's refresh cycle.
+
+    Their snapshot (observedAt) only advances every ~30-50s; between
+    refreshes the feed content is identical, so polling it every 2s
+    while no lobby is found is pure waste — and a lobby created just
+    after their snapshot still can't appear until the next one.
+
+    Design:
+    - Learn the period from deltas between successive distinct
+      observedAt values (EMA, clamped 10-90s; a delta that looks like
+      a multiple of the estimate — we slept through a refresh — is
+      divided back down).
+    - In a lobby: keep the normal 2s cadence (roster filling is
+      time-critical and each poll may catch their refresh).
+    - No lobby + known period: sleep until predicted refresh
+      (observedAt + period + epsilon), capped, since nothing can
+      change before then. If the refresh is overdue (their cycle
+      slipped), fall back to 2s polling until it advances.
+    - No estimate yet / no timestamps: normal 2s cadence.
+    Manual scans always fetch immediately and are unaffected.
+    Total request rate never exceeds the old 2s polling; idle rate
+    drops to roughly one poll per refresh cycle.
+    """
+
+    MIN_PERIOD = 10.0
+    MAX_PERIOD = 90.0
+    EPSILON = 1.0        # land just after their snapshot, not on it
+    MAX_IDLE_WAIT = 60.0  # safety cap vs a bad period estimate
+
+    def __init__(self, base_delay=LOBBY_POLL_SECONDS):
+        self.base_delay = float(base_delay)
+        self.last_observed_at = None
+        self.period = None
+
+    def observe(self, observed_at):
+        """Record a feed snapshot time; update the period estimate."""
+        if observed_at is None:
+            return
+        if self.last_observed_at is not None \
+                and observed_at > self.last_observed_at:
+            delta = observed_at - self.last_observed_at
+            if self.period and delta > 1.6 * self.period:
+                # Slept through one or more refreshes: the delta is a
+                # multiple of the true period, not a longer period.
+                delta = delta / max(1, round(delta / self.period))
+            if 3 <= delta <= 180:
+                delta = min(self.MAX_PERIOD, max(self.MIN_PERIOD, delta))
+                self.period = delta if self.period is None else \
+                    0.5 * self.period + 0.5 * delta
+        if self.last_observed_at is None \
+                or observed_at > self.last_observed_at:
+            self.last_observed_at = observed_at
+
+    def next_delay(self, now, in_lobby=False):
+        """Seconds to wait before the next auto-poll."""
+        if in_lobby or self.period is None \
+                or self.last_observed_at is None:
+            return self.base_delay
+        predicted = self.last_observed_at + self.period + self.EPSILON
+        wait = predicted - now
+        if wait <= 0:
+            # Refresh overdue: their cycle slipped (or the estimate is
+            # short). Poll at the normal cadence until it advances.
+            return self.base_delay
+        return min(max(wait, 1.0), self.MAX_IDLE_WAIT)
 
 
 def is_me(name, battletag):
@@ -884,11 +1024,18 @@ def scanning_button_state(on):
     return ("○ Scanning: OFF", "#6e7781", "white")
 
 
-def scan_status_line(on, last_summary=None):
-    """Persistent scanning status: state + last scan result/time."""
+def scan_status_line(on, last_summary=None, feed_age=None):
+    """Persistent scanning status: state + last scan result/time.
+
+    feed_age is the preformatted format_feed_age() text (or None);
+    appended so upstream snapshot lag is visible, not mysterious.
+    """
     state = (f"● Auto-scanning ON (every {LOBBY_POLL_SECONDS}s)"
              if on else "○ Auto-scanning OFF (manual scan still works)")
-    return f"{state} · {last_summary or 'no scan yet'}"
+    line = f"{state} · {last_summary or 'no scan yet'}"
+    if feed_age:
+        line += f" · {feed_age}"
+    return line
 
 
 def clear_status_text(scanning_on):
@@ -899,15 +1046,28 @@ def clear_status_text(scanning_on):
 
 
 def scan_lobby_once(battletag, region_id=DEFAULT_REGION_ID,
-                    fetch=fetch_open_lobbies):
+                    fetch=fetch_open_lobbies_payload):
     """One immediate lobby-feed scan (the manual "Scan lobby now" path,
     also used by the auto-watcher). Returns a result dict; raises on
-    feed errors so the caller can back off / report."""
-    lobby = find_my_lobby(fetch(), battletag, region_id)
+    feed errors so the caller can back off / report.
+
+    fetch() may return the whole feed payload dict (current) or a bare
+    items list (older callers/tests); either way the result carries
+    feed_observed_at (epoch seconds or None) for the age indicator
+    and the poll scheduler.
+    """
+    payload = fetch()
+    if isinstance(payload, dict):
+        items = payload.get("items", [])
+        observed_at = feed_observed_at(payload, region_id)
+    else:
+        items, observed_at = payload, None
+    lobby = find_my_lobby(items, battletag, region_id)
     if not lobby:
         return {"found": False, "named_teams": None, "roster_key": None,
                 "player_count": 0, "map_name": None, "lobby_id": None,
-                "seats_taken": None, "seats_capacity": None}
+                "seats_taken": None, "seats_capacity": None,
+                "feed_observed_at": observed_at}
     teams = lobby_roster(lobby)
     seats = lobby.get("seats") or {}
     return {"found": True,
@@ -917,7 +1077,8 @@ def scan_lobby_once(battletag, region_id=DEFAULT_REGION_ID,
             "map_name": (lobby.get("map") or {}).get("name"),
             "lobby_id": lobby.get("id") or lobby.get("lobbyId"),
             "seats_taken": seats.get("taken"),
-            "seats_capacity": seats.get("capacity")}
+            "seats_capacity": seats.get("capacity"),
+            "feed_observed_at": observed_at}
 
 
 def scan_status_text(result, battletag, when=None):
@@ -1853,30 +2014,109 @@ OCR_STOPWORDS = {
     "player", "players", "observer", "observers", "start", "game", "custom",
     "arcade", "variant", "speed", "faster", "normal", "invite", "leave",
     "terran", "zerg", "protoss", "random", "race", "color", "handicap",
+    # Lobby-screen chrome around the roster (tabs, buttons, empty slots).
+    "empty", "campaign", "versus", "collection", "collections", "waiting",
+    "public", "quit", "create", "auto", "join", "map", "info", "melee",
+    "ladder", "chat", "menu", "play", "watch", "replay", "profile",
+    "settings", "friends", "group",
 }
+OCR_RACE_WORDS = {"terran", "zerg", "protoss", "random"}
+
+
+def _ocr_name_key(name):
+    return strip_clan(name).lower()
+
+
+def _extract_ocr_teams(text):
+    """Candidate names grouped by "Team N" header, in reading order.
+
+    Returns a list of name lists: one per team header seen (names
+    before the first header form their own leading group), or a single
+    group when no header is present. Handles the real lobby layout:
+    "Name(Host)", clan tag on the line under the name, and a race word
+    trailing the name on the same line. Dedupe is by clan-stripped
+    name, case-insensitive, first occurrence wins (a later clan-tagged
+    form upgrades a bare entry in place).
+    """
+    groups = [[]]
+    seen = {}  # name key -> (group index, position)
+    pending_clan_for = None  # key a clan-only line may attach to
+
+    def add(name):
+        key = _ocr_name_key(name)
+        if key in seen:
+            gi, pos = seen[key]
+            if "<" in name and "<" not in groups[gi][pos]:
+                groups[gi][pos] = name  # upgrade bare -> clan form
+            return key
+        seen[key] = (len(groups) - 1, len(groups[-1]))
+        groups[-1].append(name)
+        return key
+
+    for raw_line in (text or "").splitlines():
+        line = raw_line.strip(" |[]{}")
+        if not line:
+            continue
+        # Team header: "Team 1" / "Team 2" (OCR may add punctuation).
+        if re.fullmatch(r"team\s*[12]\s*[:.]?", line, re.I):
+            if groups[-1]:
+                groups.append([])
+            pending_clan_for = None
+            continue
+        # Clan tag alone on a line: in the lobby UI it sits under the
+        # name, so attach it to the previous candidate if it has none.
+        m = re.fullmatch(r"<([^>]{1,12})>", line)
+        if m:
+            if pending_clan_for and pending_clan_for in seen:
+                gi, pos = seen[pending_clan_for]
+                if "<" not in groups[gi][pos]:
+                    groups[gi][pos] = f"<{m.group(1)}> {groups[gi][pos]}"
+            pending_clan_for = None
+            continue
+        # Host suffix: "Name(Host)" / "Name (Host)".
+        line = re.sub(r"\s*\(\s*host\s*\)\s*$", "", line, flags=re.I)
+        added = None
+        # BattleTag form Name#1234 (anywhere in the line).
+        for m in re.finditer(r"([A-Za-z][A-Za-z0-9_]{2,})#\d{3,}", line):
+            added = add(m.group(1))
+        if added:
+            pending_clan_for = added
+            continue
+        # Clan form <TAG> Name, optionally with a trailing race word.
+        m = re.match(r"<([^>]{1,12})>\s*([A-Za-z][A-Za-z0-9_]{2,})"
+                     r"(?:\s+([A-Za-z]+))?\s*$", line)
+        if m and (m.group(3) is None
+                  or m.group(3).lower() in OCR_RACE_WORDS):
+            pending_clan_for = add(f"<{m.group(1)}> {m.group(2)}")
+            continue
+        # Bare name, optionally with a trailing race word ("Name Zerg").
+        m = re.fullmatch(r"([A-Za-z][A-Za-z0-9_]{2,15})"
+                         r"(?:\s+([A-Za-z]+))?", line)
+        if m and m.group(1).lower() not in OCR_STOPWORDS \
+                and (m.group(2) is None
+                     or m.group(2).lower() in OCR_RACE_WORDS):
+            pending_clan_for = add(m.group(1))
+            continue
+        pending_clan_for = None
+    return [g for g in groups if g]
 
 
 def extract_names_from_ocr(text):
     """Pull candidate player names out of raw OCR text (lobby screenshot)."""
-    names = []
-    for line in text.splitlines():
-        line = line.strip(" |[](){}")
-        if not line:
-            continue
-        # BattleTag form Name#1234
-        for m in re.finditer(r"([A-Za-z][A-Za-z0-9_]{2,})#\d{3,}", line):
-            if m.group(1) not in names:
-                names.append(m.group(1))
-        # Clan form <TAG> Name
-        m = re.match(r"<([^>]{1,12})>\s*([A-Za-z][A-Za-z0-9_]{2,})", line)
-        if m and f"<{m.group(1)}> {m.group(2)}" not in names:
-            names.append(f"<{m.group(1)}> {m.group(2)}")
-            continue
-        # Bare single-token name line
-        if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{2,15}", line) \
-                and line.lower() not in OCR_STOPWORDS and line not in names:
-            names.append(line)
-    return names[:12]
+    return [name for group in _extract_ocr_teams(text)
+            for name in group][:12]
+
+
+def extract_teams_from_ocr(text):
+    """[team1_names, team2_names] when OCR saw both team headers with
+    names under each, else None (caller falls back to a flat list and
+    lets the user split teams by hand)."""
+    groups = _extract_ocr_teams(text)
+    if len(groups) >= 2:
+        # Last two groups: any stray candidates above the first header
+        # (window chrome OCR) form a leading group that isn't a team.
+        return [groups[-2][:6], groups[-1][:6]]
+    return None
 
 
 def ocr_screen():
@@ -2167,14 +2407,27 @@ def main():
     manual_requested = threading.Event()
     wake_watch = threading.Event()
     last_scan_summary = [None]
+    # Feed snapshot time (epoch) from the last scan: drives the
+    # "feed Ns old" indicator and idle poll alignment.
+    last_feed_observed_at = [None]
+    feed_scheduler = FeedPollScheduler()
 
     def refresh_scan_status():
-        scan_status.set(scan_status_line(watch_var.get(),
-                                         last_scan_summary[0]))
+        scan_status.set(scan_status_line(
+            watch_var.get(), last_scan_summary[0],
+            format_feed_age(last_feed_observed_at[0])))
 
     def note_scan(summary):
         last_scan_summary[0] = summary
         root.after(0, refresh_scan_status)
+
+    def feed_age_ticker():
+        # Keep the age counting up between polls (idle polls may now
+        # be ~a refresh cycle apart). Cheap: one label update/sec.
+        refresh_scan_status()
+        root.after(1000, feed_age_ticker)
+
+    root.after(1000, feed_age_ticker)
 
     def toggle_scanning():
         on = not watch_var.get()
@@ -2277,7 +2530,20 @@ def main():
         if not names:
             messagebox.showinfo("OCR", "No candidate names found on screen.")
             return
-        entry.delete("1.0", "end"); entry.insert("1.0", "\n".join(names))
+        teams = extract_teams_from_ocr(text)
+        entry.delete("1.0", "end")
+        if teams:
+            # Team headers seen: pre-split with the blank-line
+            # convention (your team first if your name is in a block).
+            self_name = strip_clan(battletag_var.get()).lower()
+            if any(strip_clan(n).lower() == self_name for n in teams[1]) \
+                    and not any(strip_clan(n).lower() == self_name
+                                for n in teams[0]):
+                teams = [teams[1], teams[0]]
+            entry.insert("1.0", "\n".join(teams[0]) + "\n\n"
+                         + "\n".join(teams[1]))
+        else:
+            entry.insert("1.0", "\n".join(names))
         status.set(f"OCR found {len(names)} candidate names — review, then Look up.")
 
     btns = tk.Frame(root); btns.pack(fill="x", padx=8, pady=4)
@@ -2470,6 +2736,8 @@ def main():
             result = scan_lobby_once(
                 scout.config["battletag"],
                 scout.config.get("region_id", 1))
+            last_feed_observed_at[0] = result.get("feed_observed_at")
+            feed_scheduler.observe(last_feed_observed_at[0])
             when = time.strftime("%I:%M:%S %p").lstrip("0")
             note_scan(f"last scan {when} — lobby found "
                       f"({result['player_count']} players)"
@@ -2552,7 +2820,12 @@ def main():
                 manual_requested.clear()
             outcome = run_scan(manual)
             if outcome is True:
-                delay = LOBBY_POLL_SECONDS
+                # In a lobby: normal 2s cadence. Idle: align to
+                # sc2arcade's refresh cycle (feed content cannot
+                # change between their snapshots). Manual scans wake
+                # this sleep immediately either way.
+                delay = feed_scheduler.next_delay(
+                    time.time(), in_lobby=was_in_lobby[0])
             else:
                 delay = min(LOBBY_POLL_MAX_SECONDS, delay * 2)
                 if not manual:

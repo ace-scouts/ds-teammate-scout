@@ -32,7 +32,13 @@ to stay in a lobby or leave before the match starts.
 ## How it works (primary route: lobby feed, no OCR needed)
 
 1. The app polls **sc2arcade.com's public open-lobbies API**
-   (`/api/v2/lobbies/open`) every 2 seconds (backing off to 10s if the feed errors).
+   (`/api/v2/lobbies/open`) every 2 seconds while you're in a lobby
+   (backing off to 10s if the feed errors). sc2arcade's own snapshot
+   only refreshes every ~30-50s, so the status line shows its age
+   (*"feed 40s old"* — that's why a lobby you just created can take
+   half a minute to appear), and while no lobby is found the app
+   aligns its polls to that refresh cycle instead of re-fetching an
+   unchanged snapshot every 2s. Manual scan always fetches immediately.
    The blue **🔍 Scan lobby now** button (or **F5** / **Ctrl+R**) forces an
    immediate scan instead of waiting for the next poll — it works even with
    scanning OFF (one-shot), resets the poll timer when scanning is on, and
@@ -219,7 +225,19 @@ public Direct Strike lobby, click **Don't know your feed tag? Find it**,
 type just your player name, and click your exact feed tag from the
 results — it fills in (and sets your region) for you.
 
-Two honest differences from the desktop app:
+The status line shows the feed snapshot's age (*"feed 40s old"*):
+sc2arcade refreshes it only every ~30-50s, so a lobby you just created
+may not appear until their next snapshot. To skip that wait — or for
+private lobbies the feed never sees — click **📷 Scan my screen**: pick
+your StarCraft II window, and the page grabs one frame and reads the
+roster names with OCR (Tesseract.js, loaded from CDN on first use only),
+splits the teams, and looks everyone up. Pasting or dropping a lobby
+screenshot onto the page does the same. The screenshot is processed
+locally in your browser and never uploaded; sharing stops after the
+one frame. OCR misreads happen — names land in the manual box so you
+can fix and re-look-up.
+
+Honest differences from the desktop app:
 
 - **CORS proxy required.** sc2arcade.com and ds-rating.com don't send CORS
   headers, so a web page can't call them directly — requests route through
@@ -253,14 +271,15 @@ Two honest differences from the desktop app:
   };
   ```
 
-- **No client-API / OCR features.** A web page can't reach the SC2 client
-  API on `localhost:6119` or screenshot your screen, so auto-clear on game
-  start, the in-game roster button, and OCR scan are desktop-only. The
-  primary pre-game lobby-feed route — the whole point of the tool — works
-  the same.
+- **No client-API features.** A web page can't reach the SC2 client
+  API on `localhost:6119`, so auto-clear on game start and the in-game
+  roster button are desktop-only. Screen OCR works in the browser
+  (above); the primary pre-game lobby-feed route — the whole point of
+  the tool — works the same.
 
 Source is in [`docs/`](docs/) (`index.html` + `style.css` + `app.js`,
-no build step, no dependencies), served by GitHub Pages from this repo.
+no build step; Tesseract.js is the only external load, lazy, for
+screen scan), served by GitHub Pages from this repo.
 
 ## Fallbacks
 
@@ -270,7 +289,11 @@ no build step, no dependencies), served by GitHub Pages from this repo.
   isn't confident, the row is flagged. **Double-click the row** to pick the
   right player; the pick is remembered in `cache.json`.
 - **Screen OCR** (optional): button **Scan screen (OCR)** screenshots the
-  screen and extracts candidate names into the manual box for review.
+  screen and extracts candidate names into the manual box for review
+  (team-split with a blank line when the Team 1 / Team 2 headers are
+  read). The web version's **📷 Scan my screen** does the same from a
+  browser screen-share frame or a pasted/dropped screenshot, and looks
+  the names up immediately when the team split is read.
   Setup: `pip install Pillow pytesseract` and install the Tesseract binary
   from https://github.com/UB-Mannheim/tesseract/wiki (default install path
   is auto-detected by pytesseract only if it's on PATH — if not, add
@@ -294,9 +317,12 @@ no build step, no dependencies), served by GitHub Pages from this repo.
 
 - **Public lobbies only.** Private/invite lobbies don't appear in the
   sc2arcade open-lobbies feed; use manual entry or OCR there.
-- **Feed lag.** sc2arcade observes lobbies externally; the roster can lag
-  reality by a few seconds, and a lobby that fills and starts very fast may
-  give you only a brief window. Polling is every 2s.
+- **Feed lag.** sc2arcade observes lobbies externally on a ~30-50s
+  cycle; their snapshot can lag reality by that much (the status line
+  shows *"feed Ns old"*), so a lobby you just created — or one that
+  fills and starts very fast — may appear late or only briefly.
+  Polling is every 2s in a lobby, aligned to their refresh when idle.
+  Screen OCR (above) reads your own lobby instantly and has no lag.
 - **Names are BattleTags** (`Name#1234`) in the feed; ds-rating is searched
   by the name part, preferring NA + exact match + most games. A player whose
   in-game character name differs from their BattleTag name, or a common name
