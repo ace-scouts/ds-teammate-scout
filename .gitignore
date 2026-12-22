@@ -1,0 +1,17 @@
+# Personal/runtime data — never publish
+cache.json
+config.json
+banlist.json
+history.json
+
+# Python
+__pycache__/
+*.pyc
+
+# Build artifacts
+dist/
+build/
+*.spec
+
+# OS
+.DS_Store

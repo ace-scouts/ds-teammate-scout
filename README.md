@@ -1,0 +1,282 @@
+# DS Teammate Scout
+
+Pre-game Direct Strike teammate/opponent ratings, so you can decide whether
+to stay in a lobby or leave before the match starts.
+
+<!-- Screenshot placeholder: add a screenshot of the scout window here.
+     (synthetic_lobby.png in this repo is an OCR test image, not a
+     screenshot of the app.) -->
+
+## Features
+
+- **Pre-game lobby detection** — finds your public Direct Strike lobby in
+  sc2arcade's open-lobbies feed and looks everyone up as they join, so the
+  verdict is ready seconds after the lobby fills. No OCR needed.
+- **ds-rating stats per player** — rating, rank, winrate, Recent W% from
+  their last 20 rated games, games, main race, recent form, plus sc2arcade
+  DS games played as an experience signal.
+- **Traffic-light rows** — green/yellow/red by rating (winrate fallback for
+  unrated players), your team and opponents split by section headers.
+- **Direct-cross lanes + lane-swap advice** — slot order is who you're
+  across from; the app calls each lane win/toss-up/lose and suggests a slot
+  swap when reassigning your team would improve the lanes.
+- **Leave/stay score + win-chance estimate**, with a plain-English verdict.
+- **Manual ban list** — mark a player as bad; they're flagged instantly
+  (dark red, ⛔) whenever they appear, with a sound alert.
+- **Played-with-before history**, sound alerts for banned/red teammates,
+  auto-clear when your game starts, manual scan (F5), scanning on/off
+  toggle, and manual-name / OCR / client-API fallbacks.
+- **Local only, stdlib only** — no dependencies for the core app, nothing
+  uploaded anywhere; your ban list/history/cache stay on your machine.
+
+## How it works (primary route: lobby feed, no OCR needed)
+
+1. The app polls **sc2arcade.com's public open-lobbies API**
+   (`/api/v2/lobbies/open`) every 2 seconds (backing off to 10s if the feed errors).
+   The blue **🔍 Scan lobby now** button (or **F5** / **Ctrl+R**) forces an
+   immediate scan instead of waiting for the next poll — it works even with
+   scanning OFF (one-shot), resets the poll timer when scanning is on, and
+   always reports back in the status line
+   (*"Scanned 1:05:12 AM — lobby found (Direct Strike, 6/6, 6 players)"* or
+   *"…no public lobby with YourName#1234 right now"*), even if the roster is
+   unchanged. It only looks up new/changed players; cached stats aren't
+   re-fetched. (Not to confuse with **Scan screen (OCR)** below, which
+   screenshots the screen.)
+   The **● Scanning: ON** (green) / **○ Scanning: OFF** (gray) toggle turns
+   auto-polling on/off — OFF means no polling at all, manual scan still
+   works; ON resumes polling immediately. The state is saved in
+   `config.json` and survives restarts (default ON). A status line under
+   the controls always shows the scanning state plus the last scan
+   result/time. **🧹 Clear** wipes the displayed roster, verdict, and
+   manual-entry box back to a clean slate (cache, ban list, and config
+   untouched); with scanning ON the next poll repopulates it if you're
+   in a lobby.
+2. It looks for your tag in the feed. **First run:** replace the
+   `YourName#1234` placeholder in the BattleTag box with your own tag
+   (it's saved to `config.json` next to the app). The number sc2arcade
+   lists for you can differ from your Battle.net number; matching falls
+   back to the name part, so either form works. It finds you in a
+   Direct Strike lobby roster. The roster includes team assignments.
+3. Players are looked up **as they join** (pre-warmed, in parallel), so by
+   the time the lobby fills most are already resolved. Each lookup is two
+   passes: ds-rating's search endpoint first (rating/winrate/games — enough
+   for the verdict, row appears immediately), then profile + games page
+   (Recent W%, main race, form) plus the sc2arcade DS games count,
+   updating the row in place. Local caching (12h; games count 24h);
+   request starts spaced 0.2s (ds-rating) / 0.5s (sc2arcade profiles).
+4. You get a color-coded table per team — rating, rank, overall winrate,
+   **Recent W%** (win percentage computed from the player's actual game
+   history on ds-rating: wins/losses over their last 20 rated games, shown
+   as e.g. `85% (17/20)`; `+0` counts as a win, `-0` as a loss, unrated
+   games skipped), games, **DS games** (Direct Strike games played in
+   public lobbies per sc2arcade — an experience signal; resolved from the
+   lobby feed's player handle, so manual/OCR names show `—`), **Main**
+   (main race for standard players; commander mode shows the commander), recent rating changes, flags (weak rating <2500,
+   very few
+   games, **⚠ new (N DS games)** under 50 DS games, low winrate, cold
+   streak = ≤30% over ≥10 recent games, ambiguous match) — and a
+   plain-English verdict, e.g.
+   *"your teammates avg 2,500; opponents avg 4,500. Weak teammate(s):
+   Weakling. Rough lobby — leaving is defensible."*
+
+## Color coding (red / yellow / green)
+
+Every player row is traffic-light colored so a lobby reads at a glance,
+with **Your team** and **Opponents** separated by dark section headers.
+A legend sits above the table. Color is based on **rating** wherever a
+rating exists:
+
+- 🟢 **Green — strong:** rating ≥4,500
+- 🟡 **Yellow — ok:** rating 3,000–4,499
+- 🔴 **Red — weak:** rating <3,000
+- ⛔ **Banned:** dark red with white text (never blends with plain red)
+
+The bands are tighter than the old weak<2500 / strong≥5500 extremes,
+which left nearly everyone yellow/uncolored. (The "⚠ weak rating" flag
+still uses <2500 — that's the severe case; red is the glance band.)
+
+**Unrated players** (no current ds-rating rating — most lobby players)
+are colored by fallback instead, or most rows would be gray: winrate
+≥55% green, 45–54% yellow, <45% red, adjusted by Recent W% when it
+lands (a hot streak can lift red→yellow or yellow→green; a cold streak
+drops a sub-50% player to red). Rows color as soon as the first lookup
+pass lands and update when Recent W% arrives. Pending / not-found /
+too-few-games rows stay gray.
+
+## Ban list (mark a player as bad)
+
+- **Right-click a player row** → **⛔ Mark as bad (ban list)**, or select the
+  row and click **⛔ Mark/unmark selected player as bad**. Same actions
+  remove them again.
+- **Ban list…** button opens the list: review everyone banned, remove
+  selected, or type a name and **Add name to ban list** even if they're not
+  in the current lobby.
+- Banned players show as a dark-red row with **⛔ BANNED** the instant they
+  appear in a roster (local check, no waiting on ds-rating), in every route:
+  lobby feed, manual names, OCR, client API. The verdict calls it out:
+  *"⛔ Banned player on your team: X — leave."* A banned opponent is noted
+  without the leave recommendation.
+- Stored in `banlist.json` next to the app. Entries keep the ds-rating
+  player id when known, so a rename/clan change doesn't evade the ban and a
+  different player with the same name isn't falsely flagged. Name-only
+  entries learn the id once that player is looked up unambiguously.
+
+## Alerts, history, score, lanes, auto-clear
+
+- **Sound alerts** (🔊 Sound toggle, default ON, persisted): a banned
+  player joining either team = urgent double-beep; a red-band teammate
+  arriving = single lower beep (Windows `winsound`, stdlib; tkinter bell
+  fallback elsewhere). Fires once per new arrival — no beeping every
+  poll; leaving and rejoining re-alerts, red→banned escalates. Tracking
+  runs while muted, so unmuting mid-lobby doesn't blast old arrivals.
+  You yourself never alert.
+- **Played-with-before history** (`history.json`): every lobby-feed
+  session records who shared the lobby (once per session per player,
+  however many polls see them; keyed by sc2arcade handle, else name;
+  teammate/opponent counts, first/last seen; pruned to the 2,000 most
+  recent). Repeat players get a flag like `seen 3× (last Dec 21)` —
+  prior encounters only, so a first meeting shows nothing.
+- **Leave/stay score**: one number under the verdict, e.g.
+  `Lobby score: +2.3 (stay)` / `−4.1 (leave)`, colored green/yellow/red.
+  Formula: (teammate avg − opponent avg)/300 — teammates excluding you
+  (the question is lobby quality, not your own rating) — minus 1.0 per
+  red-band teammate, plus the lane adjustment below. A banned teammate
+  caps it at −9.9 (auto-leave). Labels: ≥+0.5 stay, >−1.5 fair,
+  >−3 uphill, else leave.
+- **Win-chance estimate**: logistic on full team averages *including*
+  you (equal teams 50%, +500 avg diff ≈78%), shown as
+  `est. win chance ~62% (rough — 2 of 6 unrated)`. Unrated players use
+  a winrate-implied strength estimate (3500 + 80/winrate-point from 50,
+  clamped 1500–5500; DS-games experience estimate if no winrate) —
+  that's why it's labeled rough. Fewer than 2 strength estimates per
+  side: score and win chance show `unknown (too few ratings)` instead
+  of a fake number.
+- **Direct-cross lanes**: in 3v3 the lobby order is who you're across
+  from, so under the score: `Lanes (direct cross): 1) You ▸ win
+  (+2,909) · 2) MidMate ▸ toss-up · 3) WeakMate ▸ lose (−1,800)`, each
+  lane colored green/yellow/red. The sc2arcade feed carries explicit
+  slot+team per player (verified live); each team is sorted by slot so
+  teammate row i lines up with opponent row i across the divider, and
+  lane i pairs those two. Diff >+500 win, <−500 lose, between toss-up;
+  unrated sides use the strength estimate above and the diff is marked
+  `~` (rough); no data = `unknown`; banned teammate = ⛔ auto-lose.
+  Lanes feed the score: +0.5 per net lane won, extra −1.0 when losing
+  2+ lanes and winning none. Shown only for equal teams from the lobby
+  feed (3v3, 2v2); incomplete lobbies and manual entry omit them.
+  Rating diff is the lane signal — no race-counter table (standard
+  mode); opponent race is in the Main column on the aligned row.
+- **Lane-swap advice**: when reassigning your team's slots would
+  improve the lanes, a highlighted line under the readout says how,
+  e.g. `💡 Swap slots 2↔3 (MidMate↔WeakMate) → lanes 1W-1T-1L (now
+  1W-0T-2L)`, or `💡 Reorder: WeakMate→1, You→2, MidMate→3 → …` for a
+  rotation. Every permutation is scored by (lanes won, fewest lanes
+  lost, sum of per-lane diffs capped at ±1,500 so one blowout can't
+  dominate); advice shows only when the best assignment strictly
+  beats the current one — a same-W/T/L change needs ≥250 capped-diff
+  gain, else it's noise. Ties prefer not moving you, then fewer
+  players moved. A banned teammate's lane counts as a fixed auto-lose,
+  so the optimizer sacrifices them across from the strongest opponent
+  (the verdict still says leave). Unknown strength counts as diff 0
+  and marks the advice `(rough)`; advice is suppressed while lookups
+  are still pending, and omitted for incomplete/manual rosters.
+- **Auto-clear on game start** (🧹 Auto-clear toggle, default ON,
+  persisted): while scanning is ON and a lobby roster is displayed, the
+  app checks the SC2 client API every 5s; when a match has loaded
+  (2+ players reported) the roster clears itself —
+  *"Game started — roster cleared."* — so the next lobby starts clean.
+  Manual/OCR/client-API rosters you pulled up yourself are never wiped,
+  and SC2 not running is ignored silently.
+
+## Run it (Windows)
+
+1. Install Python 3.9+ from https://www.python.org/downloads/
+   (tick **"Add python.exe to PATH"**). No other dependencies for the core app.
+2. Double-click **`run.bat`**. (Or: `python ds_scout.py` in this folder.)
+3. Leave it running next to StarCraft II. Join a public Direct Strike lobby;
+   stats appear as players join; the verdict lands ~1-3s after
+   the final player joins (measured live).
+   The window stays on top by default (toggle in the window). A second
+   monitor is ideal; windowed/fullscreen-windowed SC2 also works.
+
+There is no prebuilt `.exe`. If you want one, build it on your PC:
+`pip install pyinstaller && pyinstaller --onefile --windowed ds_scout.py`
+
+## Fallbacks
+
+- **Manual names**: type/paste names, one per line; a blank line separates
+  your team from opponents. Click **Look up manual names**.
+- **Ambiguous names**: if several NA players share a name and the match
+  isn't confident, the row is flagged. **Double-click the row** to pick the
+  right player; the pick is remembered in `cache.json`.
+- **Screen OCR** (optional): button **Scan screen (OCR)** screenshots the
+  screen and extracts candidate names into the manual box for review.
+  Setup: `pip install Pillow pytesseract` and install the Tesseract binary
+  from https://github.com/UB-Mannheim/tesseract/wiki (default install path
+  is auto-detected by pytesseract only if it's on PATH — if not, add
+  `C:\Program Files\Tesseract-OCR` to PATH). OCR is the least reliable
+  route: stylized fonts, clan tags, and similar-looking characters
+  (l/I/1, O/0) cause errors, and it reads whatever is on screen. Review
+  names before looking up. `synthetic_lobby.png` is included to sanity-check
+  OCR name extraction.
+- **In-game client API** (bonus): button **In-game players (client API)**
+  queries `http://127.0.0.1:6119/game`. This only works once a match has
+  loaded — Blizzard's client API exposes no lobby roster, which is exactly
+  why the sc2arcade feed is the primary route. It also gives **no team
+  data** (just names), so the app cross-references the last lobby-feed
+  roster to recover the Your team / Opponents split (colors, ban flags,
+  and DS games carry over). If there's no lobby roster to cross-reference,
+  everyone renders under an **IN GAME — TEAMS UNKNOWN** header with no
+  team verdict, rather than falsely as your teammates. **🔍 Scan lobby
+  now** switches back to the normal lobby split.
+
+## Honest limits
+
+- **Public lobbies only.** Private/invite lobbies don't appear in the
+  sc2arcade open-lobbies feed; use manual entry or OCR there.
+- **Feed lag.** sc2arcade observes lobbies externally; the roster can lag
+  reality by a few seconds, and a lobby that fills and starts very fast may
+  give you only a brief window. Polling is every 2s.
+- **Names are BattleTags** (`Name#1234`) in the feed; ds-rating is searched
+  by the name part, preferring NA + exact match + most games. A player whose
+  in-game character name differs from their BattleTag name, or a common name
+  with several active NA players, can mismatch — that's what the ambiguous
+  flag + double-click pick is for.
+- **ds-rating coverage**: players with no uploaded replays won't be found
+  ("not on ds-rating"), and some profiles have no current rating (shown as
+  —). Ratings only move when replays are uploaded/parsed, so they can lag.
+- **No game-file route exists** for lobby names: replay/battle-lobby records
+  are only written at game start, and the client API (`/game`, `/ui`) does
+  not expose lobby rosters. Verified against Blizzard/client-API references
+  and community tooling; that's why this app uses the public lobby feed.
+
+## Files
+
+- `ds_scout.py` — the app (stdlib only)
+- `run.bat` — Windows launcher
+- `requirements.txt` — optional OCR deps only
+- `test_ds_scout.py` — tests: `python test_ds_scout.py` (offline) or
+  `python test_ds_scout.py --live` (real ds-rating + sc2arcade checks)
+- `cache.json` / `config.json` / `banlist.json` / `history.json` —
+  created at runtime (lookups, picks, BattleTag, toggles, ban list,
+  played-with history). Updating by unzipping over the folder
+  preserves all four; the zip never contains them.
+- `synthetic_lobby.png` — OCR test image
+
+Everything runs locally. Network calls go only to sc2arcade.com,
+ds-rating.com, and 127.0.0.1:6119. Nothing about you is uploaded anywhere.
+Your `config.json`, `cache.json`, `banlist.json`, and `history.json` are
+personal data — they're gitignored and should never be committed or shared.
+
+## Disclaimer
+
+Not affiliated with or endorsed by Blizzard Entertainment, ds-rating.com,
+or sc2arcade.com. StarCraft II is a trademark of Blizzard Entertainment.
+This tool only reads public data (sc2arcade's public lobby feed and
+ds-rating's public player pages) and your own local SC2 client API. It
+rate-limits its requests and caches aggressively — please keep it that way
+if you fork it; those are small community sites. Stats can be incomplete
+or stale (see "Honest limits" above); use your own judgment in lobbies.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

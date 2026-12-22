@@ -1,0 +1,6 @@
+# Core app: no dependencies (Python 3.9+ standard library only).
+# Optional, only for the "Scan screen (OCR)" button:
+#   pip install Pillow pytesseract
+# plus the Tesseract binary: https://github.com/UB-Mannheim/tesseract/wiki
+Pillow>=10.0; python_version >= "3.9"
+pytesseract>=0.3.10; python_version >= "3.9"
