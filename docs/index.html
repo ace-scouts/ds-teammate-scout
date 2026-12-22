@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DS Teammate Scout</title>
+<meta name="description" content="Pre-game Direct Strike lobby scouting for StarCraft II — teammate/opponent ratings, lane matchups, ban list, before the match starts.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>DS Teammate Scout</h1>
+  <p class="tagline">Pre-game Direct Strike lobby scouting — see who you're
+  playing with <em>before</em> the match starts, and decide whether to stay.</p>
+</header>
+
+<main>
+  <section class="controls" aria-label="Controls">
+    <label class="tag-label">BattleTag
+      <input id="battletag" type="text" size="16" placeholder="YourName#1234"
+             autocomplete="off" spellcheck="false">
+    </label>
+    <button id="scan-toggle" type="button" class="toggle on">● Scanning: ON</button>
+    <button id="scan-now" type="button" class="primary">🔍 Scan lobby now (F5)</button>
+    <button id="clear" type="button">🧹 Clear</button>
+  </section>
+  <p class="hint">Enter your BattleTag (<code>Name#1234</code>) and join a
+  <strong>public</strong> Direct Strike lobby. Note: the number sc2arcade lists
+  for you can differ from your Battle.net number — matching falls back to the
+  name part, so either form works. Your tag, ban list, and history are stored
+  only in this browser (localStorage).</p>
+
+  <p id="scan-status" class="scan-status" role="status"></p>
+  <p id="status" class="status" role="status"></p>
+  <div id="proxy-error" class="proxy-error" hidden></div>
+
+  <p id="verdict" class="verdict"></p>
+  <p id="score" class="score"></p>
+  <p id="lanes" class="lanes"></p>
+  <p id="swap" class="swap" hidden></p>
+
+  <div class="legend" aria-label="Row color legend">
+    <span class="chip green">🟢 strong (rating ≥4,500)</span>
+    <span class="chip yellow">🟡 ok (3,000–4,499)</span>
+    <span class="chip red">🔴 weak (&lt;3,000)</span>
+    <span class="chip banned">⛔ banned</span>
+    <span class="legend-note">unrated: colored by winrate / Recent W%</span>
+  </div>
+
+  <div class="table-wrap">
+    <table id="roster">
+      <thead>
+        <tr>
+          <th>Player</th><th>Rating</th><th>Rank</th><th>Winrate</th>
+          <th>Recent W%</th><th>Games</th><th>DS games</th><th>Main</th>
+          <th>Form</th><th>Flags</th><th></th>
+        </tr>
+      </thead>
+      <tbody id="roster-body">
+        <tr class="empty"><td colspan="11">No lobby yet — join a public
+        Direct Strike lobby, or use manual names below.</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="hint">Click a row to select it; right-click (or the ⛔ button)
+  marks/unmarks a player as bad. Double-click an ambiguous match to pick the
+  right player.</p>
+
+  <section class="ban-controls" aria-label="Ban list and sound">
+    <button id="ban-selected" type="button">⛔ Mark/unmark selected player as bad</button>
+    <button id="ban-list-open" type="button">Ban list…</button>
+    <button id="sound-toggle" type="button">🔊 Sound: ON</button>
+  </section>
+
+  <section class="manual" aria-label="Manual name entry">
+    <label for="manual-names">Manual names (one per line; blank line = other team):</label>
+    <textarea id="manual-names" rows="4" spellcheck="false"
+      placeholder="TeammateOne&#10;TeammateTwo&#10;&#10;OpponentOne&#10;OpponentTwo"></textarea>
+    <button id="manual-lookup" type="button">Look up manual names</button>
+  </section>
+
+  <details class="settings" id="settings">
+    <summary>⚙ Settings (region, CORS proxy)</summary>
+    <p>
+      <label>Region
+        <select id="region">
+          <option value="1">Americas</option>
+          <option value="2">Europe</option>
+          <option value="3">Asia</option>
+          <option value="0">Any</option>
+        </select>
+      </label>
+    </p>
+    <p>
+      <label>CORS proxy prefix
+        <input id="proxy" type="text" size="44" spellcheck="false"
+               placeholder="auto (try known public proxies)">
+      </label>
+      <button id="proxy-save" type="button">Save</button>
+      <button id="proxy-reset" type="button">Reset to auto</button>
+    </p>
+    <p class="hint">sc2arcade.com and ds-rating.com don't send CORS headers,
+    so this page must route its requests through a proxy. "Auto" tries a few
+    public proxies in turn; they can be slow, rate-limited, or disappear.
+    The reliable option is your own tiny
+    <a href="https://github.com/ace-scouts/ds-teammate-scout#web-version">Cloudflare
+    Worker</a> (free tier, ~15 lines — snippet in the README); paste its URL
+    here, e.g. <code>https://your-worker.workers.dev/?url=</code>. The target
+    URL is appended URL-encoded.</p>
+  </details>
+</main>
+
+<dialog id="ban-dialog" aria-labelledby="ban-dialog-title">
+  <h2 id="ban-dialog-title">Ban list</h2>
+  <p>Banned players are flagged ⛔ in every lobby:</p>
+  <ul id="ban-entries" class="ban-entries"></ul>
+  <p class="ban-add">
+    <input id="ban-add-name" type="text" size="24" placeholder="Player name"
+           autocomplete="off" spellcheck="false">
+    <button id="ban-add" type="button">Add name to ban list</button>
+  </p>
+  <p><button id="ban-close" type="button">Close</button></p>
+</dialog>
+
+<div id="context-menu" class="context-menu" hidden></div>
+
+<footer>
+  <p>DS Teammate Scout — GPL-3.0 ·
+  <a href="https://github.com/ace-scouts/ds-teammate-scout">github.com/ace-scouts/ds-teammate-scout</a>
+  (desktop app + source)</p>
+  <p>Not affiliated with or endorsed by Blizzard Entertainment, ds-rating.com,
+  or sc2arcade.com. StarCraft II is a trademark of Blizzard Entertainment.
+  This page only reads public data (sc2arcade's public lobby feed and
+  ds-rating's public player pages), rate-limits its requests, and caches
+  aggressively — those are small community sites. Requests pass through a
+  CORS proxy (see Settings); a self-hosted worker is the reliable option.
+  Stats can be incomplete or stale; use your own judgment in lobbies.</p>
+</footer>
+
+<script src="app.js"></script>
+</body>
+</html>

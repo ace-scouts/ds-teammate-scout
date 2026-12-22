@@ -1,0 +1,166 @@
+/* DS Teammate Scout — dark StarCraft-ish theme. Row tints match the
+   desktop app's traffic-light colors (dark text on clear tints). */
+:root {
+  --bg: #0b0e14;
+  --panel: #121826;
+  --panel-2: #182034;
+  --border: #2a3550;
+  --text: #d7deeb;
+  --muted: #8b96ad;
+  --accent: #4da3ff;
+  --accent-dark: #1f6feb;
+  --green: #95d68f;
+  --yellow: #ffe066;
+  --red: #ff9e9e;
+  --unknown: #3a4257;
+  --banned: #b00020;
+  --warn-bg: #3a2f10;
+  --warn-fg: #ffd97a;
+  --error-bg: #3d1218;
+  --error-fg: #ffb3ba;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0 auto;
+  max-width: 1020px;
+  padding: 16px;
+  background: var(--bg);
+  color: var(--text);
+  font: 15px/1.45 "Segoe UI", system-ui, -apple-system, sans-serif;
+}
+header h1 {
+  margin: 8px 0 2px;
+  font-size: 28px;
+  letter-spacing: .04em;
+  color: #fff;
+  text-shadow: 0 0 18px rgba(77, 163, 255, .45);
+}
+.tagline { margin: 0 0 14px; color: var(--muted); }
+section, .settings {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin: 10px 0;
+}
+.controls {
+  display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+}
+.tag-label { font-weight: 600; }
+input, textarea, select {
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 8px;
+  font: inherit;
+}
+button {
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 12px;
+  font: inherit;
+  cursor: pointer;
+}
+button:hover:not(:disabled) { border-color: var(--accent); }
+button:disabled { opacity: .55; cursor: wait; }
+button.primary { background: var(--accent-dark); color: #fff; font-weight: 700; }
+button.toggle { font-weight: 700; color: #fff; }
+button.toggle.on { background: #1a7f37; }
+button.toggle.off { background: #6e7781; }
+.hint { color: var(--muted); font-size: 13px; }
+.hint code, .settings code { color: var(--accent); }
+.scan-status { font-weight: 700; margin: 10px 0 0; }
+.status { color: var(--muted); margin: 2px 0 0; min-height: 1.2em; }
+.proxy-error {
+  background: var(--error-bg); color: var(--error-fg);
+  border: 1px solid var(--banned); border-radius: 8px;
+  padding: 10px 12px; margin: 10px 0;
+}
+.proxy-error a { color: #fff; }
+.verdict { font-size: 17px; font-weight: 700; margin: 12px 0 2px; }
+.verdict.alert { color: #ff6b7a; }
+.score { font-size: 16px; font-weight: 700; margin: 2px 0; }
+.lanes { margin: 2px 0; font-weight: 600; }
+.lanes .lane-win { color: #3fb950; }
+.lanes .lane-lose, .lanes .lane-banned { color: #ff6b7a; }
+.lanes .lane-toss-up { color: #e3b341; }
+.lanes .lane-unknown { color: var(--muted); }
+.swap {
+  background: var(--warn-bg); color: var(--warn-fg);
+  border-radius: 6px; padding: 6px 10px; font-weight: 700;
+}
+.legend { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 10px 0 6px; }
+.chip {
+  border-radius: 4px; padding: 2px 8px; font-size: 13px; font-weight: 700;
+  color: #000;
+}
+.chip.green { background: var(--green); }
+.chip.yellow { background: var(--yellow); }
+.chip.red { background: var(--red); }
+.chip.banned { background: var(--banned); color: #fff; }
+.legend-note { color: var(--muted); font-size: 13px; }
+.table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; }
+table { border-collapse: collapse; width: 100%; min-width: 760px; }
+th {
+  background: var(--panel-2); color: var(--muted);
+  text-align: left; font-size: 13px; padding: 6px 8px;
+  border-bottom: 1px solid var(--border); white-space: nowrap;
+}
+td { padding: 6px 8px; white-space: nowrap; }
+tr.player { cursor: pointer; color: #000; }
+tr.player.green { background: var(--green); }
+tr.player.yellow { background: var(--yellow); }
+tr.player.red { background: var(--red); }
+tr.player.unknown { background: var(--unknown); color: #c3cad9; }
+tr.player.banned { background: var(--banned); color: #fff; }
+tr.player.selected { outline: 2px solid var(--accent); outline-offset: -2px; }
+tr.section td {
+  background: #232c44; color: #fff; font-weight: 700;
+  letter-spacing: .08em; padding: 5px 8px;
+}
+tr.empty td { color: var(--muted); white-space: normal; }
+td.flags { white-space: normal; min-width: 180px; font-size: 13px; }
+.ban-btn {
+  background: transparent; border: none; padding: 2px 6px;
+  font-size: 15px; opacity: .65;
+}
+.ban-btn:hover { opacity: 1; }
+.ban-controls { display: flex; flex-wrap: wrap; gap: 8px; }
+.manual label { display: block; margin-bottom: 6px; }
+.manual textarea { width: 100%; margin-bottom: 8px; }
+.settings summary { cursor: pointer; font-weight: 700; }
+.settings input[type="text"] { max-width: 100%; }
+dialog {
+  background: var(--panel); color: var(--text);
+  border: 1px solid var(--border); border-radius: 10px;
+  max-width: min(440px, 92vw); width: 440px;
+}
+dialog::backdrop { background: rgba(0, 0, 0, .6); }
+.ban-entries { list-style: none; padding: 0; margin: 8px 0; max-height: 40vh; overflow-y: auto; }
+.ban-entries li {
+  display: flex; justify-content: space-between; align-items: center;
+  gap: 8px; padding: 5px 8px; border-bottom: 1px solid var(--border);
+}
+.ban-entries .none { color: var(--muted); }
+.ban-add { display: flex; gap: 8px; flex-wrap: wrap; }
+.context-menu {
+  position: fixed; z-index: 50; min-width: 220px;
+  background: var(--panel-2); border: 1px solid var(--border);
+  border-radius: 8px; padding: 4px; box-shadow: 0 8px 24px rgba(0,0,0,.5);
+}
+.context-menu button {
+  display: block; width: 100%; text-align: left;
+  background: transparent; border: none; padding: 7px 10px;
+}
+.context-menu button:hover { background: var(--panel); }
+footer { color: var(--muted); font-size: 13px; margin: 22px 0 8px; }
+footer a, .settings a { color: var(--accent); }
+@media (max-width: 640px) {
+  body { padding: 10px; font-size: 14px; }
+  header h1 { font-size: 23px; }
+  .controls button, .ban-controls button { flex: 1 1 auto; }
+  table { min-width: 680px; }
+}

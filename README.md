@@ -201,6 +201,55 @@ too-few-games rows stay gray.
 There is no prebuilt `.exe`. If you want one, build it on your PC:
 `pip install pyinstaller && pyinstaller --onefile --windowed ds_scout.py`
 
+## Web version
+
+**https://ace-scouts.github.io/ds-teammate-scout** — the same scout in your
+browser, no install. Enter your BattleTag, join a public Direct Strike
+lobby, get the same color-coded roster, lanes, score, verdict, ban list,
+history, and sound alerts. Your tag/ban list/history/cache live in your
+browser's localStorage; nothing is uploaded. Works on a phone, too.
+
+Two honest differences from the desktop app:
+
+- **CORS proxy required.** sc2arcade.com and ds-rating.com don't send CORS
+  headers, so a web page can't call them directly — requests route through
+  a proxy. Out of the box the page auto-tries a few public proxies
+  (allorigins, codetabs, corsproxy.io); they work until they don't —
+  public proxies get rate-limited, add API keys, or disappear. The
+  reliable option is your own **Cloudflare Worker** (free tier is plenty):
+  create a Worker with the snippet below, deploy it, and paste its URL
+  (e.g. `https://your-worker.workers.dev/?url=`) into the page's
+  **Settings → CORS proxy prefix**. The target URL is appended URL-encoded.
+
+  ```js
+  export default {
+    async fetch(request) {
+      const target = new URL(request.url).searchParams.get("url");
+      if (!target) return new Response("missing ?url=", { status: 400 });
+      const host = new URL(target).hostname;
+      if (!["sc2arcade.com", "ds-rating.com"].includes(host)) {
+        return new Response("host not allowed", { status: 403 });
+      }
+      const upstream = await fetch(target, {
+        headers: { "User-Agent": "DS-Teammate-Scout (web)" },
+      });
+      const headers = new Headers(upstream.headers);
+      headers.set("Access-Control-Allow-Origin", "*");
+      return new Response(upstream.body,
+                          { status: upstream.status, headers });
+    },
+  };
+  ```
+
+- **No client-API / OCR features.** A web page can't reach the SC2 client
+  API on `localhost:6119` or screenshot your screen, so auto-clear on game
+  start, the in-game roster button, and OCR scan are desktop-only. The
+  primary pre-game lobby-feed route — the whole point of the tool — works
+  the same.
+
+Source is in [`docs/`](docs/) (`index.html` + `style.css` + `app.js`,
+no build step, no dependencies), served by GitHub Pages from this repo.
+
 ## Fallbacks
 
 - **Manual names**: type/paste names, one per line; a blank line separates
@@ -251,7 +300,8 @@ There is no prebuilt `.exe`. If you want one, build it on your PC:
 
 ## Files
 
-- `ds_scout.py` — the app (stdlib only)
+- `ds_scout.py` — the desktop app (stdlib only)
+- `docs/` — the web version (static site for GitHub Pages, no build step)
 - `run.bat` — Windows launcher
 - `requirements.txt` — optional OCR deps only
 - `test_ds_scout.py` — tests: `python test_ds_scout.py` (offline) or
