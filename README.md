@@ -3,9 +3,10 @@
 Pre-game Direct Strike teammate/opponent ratings, so you can decide whether
 to stay in a lobby or leave before the match starts.
 
-<!-- Screenshot placeholder: add a screenshot of the scout window here.
-     (synthetic_lobby.png in this repo is an OCR test image, not a
-     screenshot of the app.) -->
+![DS Teammate Scout web version showing a scouted lobby (synthetic roster data)](docs/screenshot.png)
+
+*Web version with a synthetic roster. The desktop app shows the same
+roster, lanes, score, and verdict in a native window.*
 
 ## Features
 
@@ -24,8 +25,9 @@ to stay in a lobby or leave before the match starts.
 - **Manual ban list** — mark a player as bad; they're flagged instantly
   (dark red, ⛔) whenever they appear, with a sound alert.
 - **Played-with-before history**, sound alerts for banned/red teammates,
-  auto-clear when your game starts, manual scan (F5), scanning on/off
-  toggle, and manual-name / OCR / client-API fallbacks.
+  auto-clear + auto-off when your game starts, manual scan (F5),
+  opt-in scanning toggle (OFF until you turn it on), persistent
+  screen watch, and manual-name / OCR / client-API fallbacks.
 - **Local only, stdlib only** — no dependencies for the core app, nothing
   uploaded anywhere; your ban list/history/cache stay on your machine.
 
@@ -48,10 +50,14 @@ to stay in a lobby or leave before the match starts.
    unchanged. It only looks up new/changed players; cached stats aren't
    re-fetched. (Not to confuse with **Scan screen (OCR)** below, which
    screenshots the screen.)
-   The **● Scanning: ON** (green) / **○ Scanning: OFF** (gray) toggle turns
-   auto-polling on/off — OFF means no polling at all, manual scan still
-   works; ON resumes polling immediately. The state is saved in
-   `config.json` and survives restarts (default ON). A status line under
+   The **● Scanning: ON** (green) / **○ Scanning: OFF — turn on to
+   scout** toggle turns auto-polling on/off — OFF means no polling at
+   all, manual scan still works; ON resumes polling immediately.
+   **Scanning is opt-in: it starts OFF** (kind to the community APIs)
+   until you turn it on; after that your choice is saved in
+   `config.json` / localStorage and survives restarts. When your game
+   starts it turns itself back off (see Auto-off below), so each
+   lobby session starts with one deliberate click. A status line under
    the controls always shows the scanning state plus the last scan
    result/time. **🧹 Clear** wipes the displayed roster, verdict, and
    manual-entry box back to a clean slate (cache, ban list, and config
@@ -189,13 +195,22 @@ too-few-games rows stay gray.
   (the verdict still says leave). Unknown strength counts as diff 0
   and marks the advice `(rough)`; advice is suppressed while lookups
   are still pending, and omitted for incomplete/manual rosters.
-- **Auto-clear on game start** (🧹 Auto-clear toggle, default ON,
-  persisted): while scanning is ON and a lobby roster is displayed, the
-  app checks the SC2 client API every 5s; when a match has loaded
-  (2+ players reported) the roster clears itself —
-  *"Game started — roster cleared."* — so the next lobby starts clean.
-  Manual/OCR/client-API rosters you pulled up yourself are never wiped,
-  and SC2 not running is ignored silently.
+- **Auto-off + auto-clear on game start** (⏹ Auto-off in game and
+  🧹 Auto-clear toggles, both default ON, persisted): while scanning
+  or screen watch is running and an automatically maintained roster
+  (lobby feed or watch) is displayed, the desktop app checks the SC2
+  client API every 5s; when a match has loaded (2+ players reported)
+  it **stops scanning/watching** — *"Game started — scanning turned
+  OFF to be kind to the APIs"* — and clears the roster so the next
+  lobby starts clean. Manual/client-API rosters you pulled up
+  yourself never trigger this, and SC2 not running is ignored
+  silently. The web version has no client API, so it infers game
+  start from sustained evidence instead: a full lobby vanishing from
+  the feed (snapshot clock advanced, ~35s gone), or watch OCR seeing
+  no lobby for ~20s after a full roster. One transient reading never
+  triggers it; leaving a full lobby by hand eventually does — one
+  click turns scanning back on. Web toggle: **Settings → Turn
+  scanning/watch off when my game starts**.
 
 ## Run it (Windows)
 
@@ -285,8 +300,10 @@ Honest differences from the desktop app:
   ```
 
 - **No client-API features.** A web page can't reach the SC2 client
-  API on `localhost:6119`, so auto-clear on game start and the in-game
-  roster button are desktop-only. Screen OCR works in the browser
+  API on `localhost:6119`, so the in-game roster button is
+  desktop-only, and auto-off on game start uses the sustained-
+  evidence inference described above instead of the client API.
+  Screen OCR works in the browser
   (above); the primary pre-game lobby-feed route — the whole point of
   the tool — works the same.
 
@@ -306,10 +323,14 @@ for up to 10 minutes.
 - **Ambiguous names**: if several NA players share a name and the match
   isn't confident, the row is flagged. **Double-click the row** to pick the
   right player; the pick is remembered in `cache.json`.
-- **Screen OCR** (optional): button **Scan screen (OCR)** screenshots the
-  screen and extracts candidate names into the manual box for review
-  (team-split with a blank line when the Team 1 / Team 2 headers are
-  read). The web version's **📷 Scan my screen** does the same from a
+- **Screen watch / OCR** (optional, desktop + web): **👁 Watch my
+  screen** is persistent — on desktop it grabs the whole screen every
+  ~2.5s (keep the SC2 lobby visible; there is no window picker),
+  OCRs only when the picture changes, and updates the roster as
+  players join/leave, superseding the laggy feed while it can see a
+  lobby. **📷 Scan my screen** reads one frame into the manual box
+  for review (team-split with a blank line when the Team 1 / Team 2
+  headers are read). The web version's **📷 Scan my screen** does the same from a
   browser screen-share frame or a pasted/dropped screenshot, and looks
   the names up immediately when the team split is read; **👁 Watch my
   screen** keeps the share alive and re-reads on change (see Web
