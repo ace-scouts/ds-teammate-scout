@@ -251,7 +251,11 @@ page only steers the picker toward window surfaces and excludes
 itself) and the roster updates itself as players join/leave, even
 while you alt-tab to the game. It re-reads the screen only when the
 picture changes, supersedes the laggy feed while it can see a lobby,
-and never wipes the roster when you tab into a game or menu. Your
+and never wipes the roster when you tab into a game or menu. A
+watch read only applies when your own name is in it and each team
+block has at most 3 names — menu tabs and the lobby Settings panel
+read as "players" otherwise, so those reads are rejected whole and
+the feed keeps working. Your
 preference to watch is remembered, so re-arming next session is one
 click plus the picker. **📷 Scan my screen** reads a single frame
 instead; pasting or dropping a lobby screenshot onto the page does
@@ -386,6 +390,7 @@ for up to 10 minutes.
 - `requirements.txt` — optional OCR deps only
 - `test_ds_scout.py` — tests: `python test_ds_scout.py` (offline) or
   `python test_ds_scout.py --live` (real ds-rating + sc2arcade checks)
+- `test_app.js` — web pure-logic tests: `node test_app.js` (offline)
 - `cache.json` / `config.json` / `banlist.json` / `history.json` —
   created at runtime (lookups, picks, BattleTag, toggles, ban list,
   played-with history). Updating by unzipping over the folder

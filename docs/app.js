@@ -818,39 +818,59 @@ function watchRosterDecision(prevKey, groups, selfName) {
   //  - "apply":     roster changed; teams is [Your team, Opponents]
   //  - "unchanged": same roster as last applied; do nothing
   //  - "no-lobby":  no roster on screen (menu / in game / alone);
-  //                 never wipe the displayed roster for this
+  //                 never wipe the displayed roster for this.
+  //                 reason "self-absent": names were read but yours
+  //                 wasn't among them — a menu screen, someone
+  //                 else's lobby, or OCR misread your name. Not
+  //                 applied, and watch releases the feed either way.
   //  - "unusable":  names read but teams can't be placed safely
+  //                 (reason "oversized": a block over 3 names — a
+  //                 Direct Strike team is 3, so that's chrome or a
+  //                 missed split, never sliced down to fit)
   const clean = (groups || []).filter((g) => g && g.length);
   const names = clean.flat().slice(0, 12);
   const self = String(selfName || "").toLowerCase();
+  const hasSelf = (block) => Boolean(self) && block.some(
+    (n) => stripClan(n).toLowerCase() === self);
   let teams = null;
   if (clean.length >= 2) {
-    teams = orientOcrTeams(
-      [clean[clean.length - 2].slice(0, 6),
-       clean[clean.length - 1].slice(0, 6)], self);
+    const blocks = [clean[clean.length - 2], clean[clean.length - 1]];
+    if (self && !blocks.some(hasSelf)) {
+      return { action: "no-lobby", reason: "self-absent",
+               key: null, teams: null, names };
+    }
+    if (blocks.some((b) => b.length > 3)) {
+      return { action: "unusable", reason: "oversized",
+               key: null, teams: null, names };
+    }
+    teams = orientOcrTeams(blocks, self);
   } else if (clean.length === 1) {
     const group = clean[0];
-    const hasSelf = self && group.some(
-      (n) => stripClan(n).toLowerCase() === self);
-    if (hasSelf && group.length >= 2 && group.length <= 3) {
+    if (hasSelf(group) && group.length >= 2 && group.length <= 3) {
       // Only your block read (opponents not joined yet, or their
       // header/slots missed): a Direct Strike team is at most 3, so
       // 2-3 names including you is your team. More than 3 in one
       // block means the team split was missed — don't guess.
       teams = [group.slice(0, 3), []];
     } else if (names.length < 2) {
-      return { action: "no-lobby", key: null, teams: null, names };
+      return { action: "no-lobby", reason: null,
+               key: null, teams: null, names };
+    } else if (self && !hasSelf(group)) {
+      return { action: "no-lobby", reason: "self-absent",
+               key: null, teams: null, names };
     } else {
-      return { action: "unusable", key: null, teams: null, names };
+      return { action: "unusable", reason: "oversized",
+               key: null, teams: null, names };
     }
   } else {
-    return { action: "no-lobby", key: null, teams: null, names };
+    return { action: "no-lobby", reason: null,
+             key: null, teams: null, names };
   }
   const key = teams.map((block) => block.map(
     (n) => stripClan(n).toLowerCase()).join(",")).join("|");
   return {
     action: key === prevKey ? "unchanged" : "apply",
-    key, teams, names,
+    reason: null, key, teams, names,
   };
 }
 function feedShouldYieldToWatch(watchActive, watchHasRoster) {
@@ -948,12 +968,24 @@ class GameStartDetector {
 const OCR_STOPWORDS = new Set([
   "direct", "strike", "team", "open", "closed", "ready", "lobby", "host",
   "player", "players", "observer", "observers", "start", "game", "custom",
-  "arcade", "variant", "speed", "faster", "normal", "invite", "leave",
-  "terran", "zerg", "protoss", "random", "race", "color", "handicap",
-  "empty", "campaign", "versus", "collection", "collections", "waiting",
-  "public", "quit", "create", "auto", "join", "map", "info", "melee",
-  "ladder", "chat", "menu", "play", "watch", "replay", "profile",
-  "settings", "friends", "group",
+  "arcade", "variant", "variants", "speed", "faster", "normal", "invite",
+  "leave", "terran", "zerg", "protoss", "random", "race", "color",
+  "handicap",
+  // Menu/lobby chrome around the roster (tabs, sub-tabs, buttons,
+  // empty slots). Plurals matter: the Custom screen's tabs read
+  // REPLAYS / LOBBIES / CAMPAIGNS, not the singular forms.
+  "empty", "campaign", "campaigns", "versus", "collection", "collections",
+  "waiting", "public", "quit", "create", "auto", "join", "map", "info",
+  "melee", "ladder", "chat", "menu", "play", "watch", "replay", "replays",
+  "lobbies", "profile", "settings", "friends", "group", "coop",
+  "bookmarks", "bookmark", "genres", "genre", "search", "mod", "mods",
+  "mode", "modes", "played", "options", "exit",
+  // Lobby Settings panel (right column, interleaved into OCR reading
+  // order): Mode / Standard Units / Game Server Eastern / Premium
+  // Content, plus Pending slots. "ndard" is "Standard" truncated by
+  // the panel edge, as read live Dec 22, 2026.
+  "standard", "ndard", "units", "unit", "server", "servers", "eastern",
+  "western", "central", "premium", "content", "pending", "more",
 ]);
 const OCR_RACE_WORDS = new Set(["terran", "zerg", "protoss", "random"]);
 function extractOcrGroups(text) {
@@ -995,6 +1027,10 @@ function extractOcrGroups(text) {
       continue;
     }
     line = line.replace(/\s*\(\s*host\s*\)\s*$/i, "");
+    // "Name (Pending..)" — a joining player; without this strip the
+    // whole line fails the name pattern and the player vanishes.
+    line = line.replace(/\s*\(\s*pending\.*\s*\)\s*$/i, "")
+               .replace(/\s+pending\.+\s*$/i, "");
     let added = null;
     for (const bm of line.matchAll(/([A-Za-z][A-Za-z0-9_]{2,})#\d{3,}/g)) {
       added = add(bm[1]);
@@ -1002,8 +1038,9 @@ function extractOcrGroups(text) {
     if (added) { pendingClanFor = added; continue; }
     m = /^<([^>]{1,12})>\s*([A-Za-z][A-Za-z0-9_]{2,})(?:\s+([A-Za-z]+))?$/
       .exec(line);
-    if (m && (m[3] === undefined ||
-              OCR_RACE_WORDS.has(m[3].toLowerCase()))) {
+    if (m && !OCR_STOPWORDS.has(m[2].toLowerCase()) &&
+        (m[3] === undefined ||
+         OCR_RACE_WORDS.has(m[3].toLowerCase()))) {
       pendingClanFor = add(`<${m[1]}> ${m[2]}`);
       continue;
     }
@@ -1119,8 +1156,20 @@ function verdict(myTeam, oppTeam, selfName = SELF_DS_NAME) {
     suffix = ` ⛔ Banned player opposite: ${bannedOpp.join(", ")}.`;
   }
   if (mine === null && theirs === null) {
-    if (prefix || suffix) return (prefix + "No ratings found yet.").trim() + suffix;
-    return "No ratings found yet — can't judge this lobby.";
+    // mine excludes you, so this also fires when only YOUR rating
+    // is in — never claim "no ratings" with a rated player on screen.
+    const selfRated = myTeam.concat(oppTeam).some((p) =>
+      p.rating !== null && p.rating !== undefined &&
+      stripClan(p.name || p.query || "").toLowerCase() ===
+        selfName.toLowerCase());
+    const noRatings = selfRated
+      ? "Only your rating found so far — can't judge this lobby yet."
+      : "No ratings found yet — can't judge this lobby.";
+    if (prefix || suffix) {
+      return (prefix + noRatings.replace(/ — can't judge.*$/, "."))
+        .trim() + suffix;
+    }
+    return noRatings;
   }
   const parts = [];
   if (mine !== null) parts.push(`your teammates avg ${fmtInt(mine)}`);
@@ -1325,9 +1374,15 @@ function winProbability(myAvg, oppAvg) {
 function lobbyMetrics(myTeam, oppTeam, useLanes = false,
                       selfName = SELF_DS_NAME) {
   const lanes = useLanes ? laneMatchups(myTeam, oppTeam) : [];
-  const [mateAvg, mateKnown] = teamStrength(myTeam, true, selfName);
-  const [oppAvg, oppKnown] = teamStrength(oppTeam);
+  const [mateAvg, mateKnown, mateReal] =
+    teamStrength(myTeam, true, selfName);
+  const [oppAvg, oppKnown, oppReal] = teamStrength(oppTeam);
   const [myFullAvg, myFullKnown] = teamStrength(myTeam);
+  // Winrate-implied estimates may refine a score, but with zero real
+  // ratings among teammates/opponents there is nothing to judge:
+  // the verdict says "can't judge", so no stay/leave score and no
+  // win % either (a banned teammate still caps to leave below).
+  const hasRealRating = mateReal + oppReal > 0;
   const total = myTeam.length + oppTeam.length;
   const unrated = myTeam.concat(oppTeam)
     .filter((p) => p.rating === null || p.rating === undefined).length;
@@ -1337,7 +1392,11 @@ function lobbyMetrics(myTeam, oppTeam, useLanes = false,
                       ? laneSwapAdvice(myTeam, oppTeam, selfName) : null,
                     unrated, total, rough: unrated > 0,
                     mate_avg: mateAvg, opp_avg: oppAvg };
-  if (mateKnown >= 2 && oppKnown >= 2) {
+  const bannedMate = myTeam.some((p) => p.banned &&
+    stripClan(p.name || p.query || "").toLowerCase() !==
+      selfName.toLowerCase());
+  if (mateKnown >= 2 && oppKnown >= 2 &&
+      (hasRealRating || bannedMate)) {
     let score = (mateAvg - oppAvg) / 300.0;
     const redMates = myTeam.filter((p) =>
       stripClan(p.name || p.query || "").toLowerCase() !==
@@ -1350,9 +1409,6 @@ function lobbyMetrics(myTeam, oppTeam, useLanes = false,
       score += 0.5 * (wins - losses);
       if (losses >= 2 && wins === 0) score -= 1.0;
     }
-    const bannedMate = myTeam.some((p) => p.banned &&
-      stripClan(p.name || p.query || "").toLowerCase() !==
-        selfName.toLowerCase());
     if (bannedMate) score = Math.min(score, -9.9);
     let label, color;
     if (score >= 0.5) { label = "stay"; color = "#3fb950"; }
@@ -1361,7 +1417,7 @@ function lobbyMetrics(myTeam, oppTeam, useLanes = false,
     else { label = "leave"; color = "#ff6b7a"; }
     Object.assign(metrics, { score, label, color });
   }
-  if (myFullKnown >= 2 && oppKnown >= 2) {
+  if (hasRealRating && myFullKnown >= 2 && oppKnown >= 2) {
     metrics.win_pct = Math.round(100.0 * winProbability(myFullAvg, oppAvg));
   }
   return metrics;
@@ -2636,27 +2692,42 @@ if (typeof document !== "undefined") {
         `(${decision.names.length} players). Fix any OCR misreads ` +
         "in the manual box; watch keeps updating as the lobby changes.");
     } else if (decision.action === "no-lobby") {
+      const selfAbsent = decision.reason === "self-absent";
       if (w.hasRoster) {
         w.hasRoster = false;
         w.appliedKey = null;
         w.sessionId = null;
-        setScreenScanStatus(
-          `👁 Watching — no lobby roster on screen ${when} (in game ` +
-          "or menu?). Keeping the last roster; the feed can take " +
-          "over again.");
-      } else if (w.lastAction !== "no-lobby") {
-        setScreenScanStatus(
-          "👁 Watching — no lobby roster seen yet. Join or host a " +
-          "Direct Strike lobby and it will appear here.");
+        setScreenScanStatus(selfAbsent
+          ? `👁 Watching — read ${decision.names.length} names at ` +
+            `${when} but yours wasn't among them (menu screen, ` +
+            "someone else's lobby, or OCR misread your name), so " +
+            "nothing was applied. Keeping the last roster; the " +
+            "feed can take over again."
+          : `👁 Watching — no lobby roster on screen ${when} (in ` +
+            "game or menu?). Keeping the last roster; the feed " +
+            "can take over again.");
+      } else if (w.lastAction !== decision.action + ":" + decision.reason) {
+        setScreenScanStatus(selfAbsent
+          ? `👁 Watching — read ${decision.names.length} names but ` +
+            "yours wasn't among them (menu screen, someone else's " +
+            "lobby, or OCR misread your name), so nothing was " +
+            "applied. The lobby feed still works."
+          : "👁 Watching — no lobby roster seen yet. Join or host " +
+            "a Direct Strike lobby and it will appear here.");
       }
     } else if (decision.action === "unusable" &&
-               w.lastAction !== "unusable") {
+               w.lastAction !== decision.action + ":" + decision.reason) {
       setScreenScanStatus(
         `👁 Watching — read ${decision.names.length} names but ` +
-        "couldn't place the teams safely, so nothing was applied. " +
+        (decision.reason === "oversized"
+          ? "a team block had more than 3 names (menu/settings " +
+            "text read as players, or a missed team split), so " +
+            "nothing was applied. The lobby feed still works. "
+          : "couldn't place the teams safely, so nothing was " +
+            "applied. ") +
         "Make sure the whole lobby roster is visible.");
     }
-    w.lastAction = decision.action;
+    w.lastAction = decision.action + ":" + decision.reason;
     if (config.auto_off_on_game_start &&
         gameStartDetector.noteWatch({
           action: decision.action,

@@ -1447,9 +1447,20 @@ def verdict(my_team, opp_team, self_name=SELF_DS_NAME):
     if banned_opp:
         suffix = f" ⛔ Banned player opposite: {', '.join(banned_opp)}."
     if mine is None and theirs is None:
+        # mine excludes you, so this also fires when only YOUR rating
+        # is in — never claim "no ratings" with a rated player on screen.
+        self_rated = any(
+            p.get("rating") is not None
+            and strip_clan(p.get("name") or p.get("query", "")).lower()
+            == self_name.lower()
+            for p in list(my_team) + list(opp_team))
+        no_ratings = ("Only your rating found so far — can't judge "
+                      "this lobby yet." if self_rated else
+                      "No ratings found yet — can't judge this lobby.")
         if prefix or suffix:
-            return (prefix + "No ratings found yet.").strip() + suffix
-        return "No ratings found yet — can't judge this lobby."
+            short = re.sub(r" — can't judge.*$", ".", no_ratings)
+            return (prefix + short).strip() + suffix
+        return no_ratings
     parts = []
     if mine is not None:
         parts.append(f"your teammates avg {mine:,.0f}")
@@ -1727,12 +1738,21 @@ def lobby_metrics(my_team, opp_team, use_lanes=False,
     Win chance: logistic on full team averages INCLUDING you.
     Both need >=2 strength estimates per side, else score is None and
     win chance is None (shown as unknown, never a fake number).
+    Winrate-implied estimates may refine a score, but with zero real
+    ratings among teammates/opponents there is nothing to judge: the
+    verdict says "can't judge", so no stay/leave score and no win %
+    either (a banned teammate still caps to leave).
     """
     lanes = lane_matchups(my_team, opp_team) if use_lanes else []
     mate_avg, mate_known, mate_real = _team_strength(
         my_team, exclude_self=True, self_name=self_name)
     opp_avg, opp_known, opp_real = _team_strength(opp_team)
     my_full_avg, my_full_known, _ = _team_strength(my_team)
+    has_real_rating = mate_real + opp_real > 0
+    banned_mate = any(
+        p.get("banned") and strip_clan(
+            p.get("name") or p.get("query", "")).lower()
+        != self_name.lower() for p in my_team)
     total = len(my_team) + len(opp_team)
     unrated = sum(1 for p in list(my_team) + list(opp_team)
                   if p.get("rating") is None)
@@ -1744,7 +1764,8 @@ def lobby_metrics(my_team, opp_team, use_lanes=False,
                "unrated": unrated,
                "total": total, "rough": unrated > 0,
                "mate_avg": mate_avg, "opp_avg": opp_avg}
-    if mate_known >= 2 and opp_known >= 2:
+    if mate_known >= 2 and opp_known >= 2 \
+            and (has_real_rating or banned_mate):
         score = (mate_avg - opp_avg) / 300.0
         red_mates = [p for p in my_team
                      if strip_clan(p.get("name") or p.get("query", ""))
@@ -1758,10 +1779,6 @@ def lobby_metrics(my_team, opp_team, use_lanes=False,
             score += 0.5 * (wins - losses)
             if losses >= 2 and wins == 0:
                 score -= 1.0
-        banned_mate = any(
-            p.get("banned") and strip_clan(
-                p.get("name") or p.get("query", "")).lower()
-            != self_name.lower() for p in my_team)
         if banned_mate:
             score = min(score, -9.9)
         if score >= 0.5:
@@ -1773,7 +1790,7 @@ def lobby_metrics(my_team, opp_team, use_lanes=False,
         else:
             label, color = "leave", "#b00020"
         metrics.update({"score": score, "label": label, "color": color})
-    if my_full_known >= 2 and opp_known >= 2:
+    if has_real_rating and my_full_known >= 2 and opp_known >= 2:
         metrics["win_pct"] = round(
             100.0 * win_probability(my_full_avg, opp_avg))
     return metrics
@@ -2035,13 +2052,24 @@ class RosterScout:
 OCR_STOPWORDS = {
     "direct", "strike", "team", "open", "closed", "ready", "lobby", "host",
     "player", "players", "observer", "observers", "start", "game", "custom",
-    "arcade", "variant", "speed", "faster", "normal", "invite", "leave",
-    "terran", "zerg", "protoss", "random", "race", "color", "handicap",
-    # Lobby-screen chrome around the roster (tabs, buttons, empty slots).
-    "empty", "campaign", "versus", "collection", "collections", "waiting",
-    "public", "quit", "create", "auto", "join", "map", "info", "melee",
-    "ladder", "chat", "menu", "play", "watch", "replay", "profile",
-    "settings", "friends", "group",
+    "arcade", "variant", "variants", "speed", "faster", "normal", "invite",
+    "leave", "terran", "zerg", "protoss", "random", "race", "color",
+    "handicap",
+    # Menu/lobby chrome around the roster (tabs, sub-tabs, buttons,
+    # empty slots). Plurals matter: the Custom screen's tabs read
+    # REPLAYS / LOBBIES / CAMPAIGNS, not the singular forms.
+    "empty", "campaign", "campaigns", "versus", "collection", "collections",
+    "waiting", "public", "quit", "create", "auto", "join", "map", "info",
+    "melee", "ladder", "chat", "menu", "play", "watch", "replay", "replays",
+    "lobbies", "profile", "settings", "friends", "group", "coop",
+    "bookmarks", "bookmark", "genres", "genre", "search", "mod", "mods",
+    "mode", "modes", "played", "options", "exit",
+    # Lobby Settings panel (right column, interleaved into OCR reading
+    # order): Mode / Standard Units / Game Server Eastern / Premium
+    # Content, plus Pending slots. "ndard" is "Standard" truncated by
+    # the panel edge, as read live Dec 22, 2026.
+    "standard", "ndard", "units", "unit", "server", "servers", "eastern",
+    "western", "central", "premium", "content", "pending", "more",
 }
 OCR_RACE_WORDS = {"terran", "zerg", "protoss", "random"}
 
@@ -2098,6 +2126,10 @@ def _extract_ocr_teams(text):
             continue
         # Host suffix: "Name(Host)" / "Name (Host)".
         line = re.sub(r"\s*\(\s*host\s*\)\s*$", "", line, flags=re.I)
+        # "Name (Pending..)" — a joining player; without this strip
+        # the whole line fails the name pattern and the player vanishes.
+        line = re.sub(r"\s*\(\s*pending\.*\s*\)\s*$", "", line, flags=re.I)
+        line = re.sub(r"\s+pending\.+\s*$", "", line, flags=re.I)
         added = None
         # BattleTag form Name#1234 (anywhere in the line).
         for m in re.finditer(r"([A-Za-z][A-Za-z0-9_]{2,})#\d{3,}", line):
@@ -2108,8 +2140,9 @@ def _extract_ocr_teams(text):
         # Clan form <TAG> Name, optionally with a trailing race word.
         m = re.match(r"<([^>]{1,12})>\s*([A-Za-z][A-Za-z0-9_]{2,})"
                      r"(?:\s+([A-Za-z]+))?\s*$", line)
-        if m and (m.group(3) is None
-                  or m.group(3).lower() in OCR_RACE_WORDS):
+        if m and m.group(2).lower() not in OCR_STOPWORDS \
+                and (m.group(3) is None
+                     or m.group(3).lower() in OCR_RACE_WORDS):
             pending_clan_for = add(f"<{m.group(1)}> {m.group(2)}")
             continue
         # Bare name, optionally with a trailing race word ("Name Zerg").
@@ -2231,33 +2264,50 @@ def watch_roster_decision(prev_key, groups, self_name):
     """What one watch-mode OCR result should do. Pure; mirrors
     watchRosterDecision in docs/app.js.
       apply / unchanged / no-lobby (never wipe) / unusable (don't guess)
-    Returns {action, key, teams, names}."""
+    reason "self-absent": names read but yours wasn't among them
+    (menu screen, someone else's lobby, or OCR misread your name) —
+    not applied, watch releases the feed. reason "oversized": a
+    block over 3 names (a DS team is 3) — chrome or a missed split,
+    never sliced down to fit.
+    Returns {action, reason, key, teams, names}."""
     clean = [g for g in (groups or []) if g]
     names = [n for g in clean for n in g][:12]
     self_key = (self_name or "").lower()
+
+    def has_self(block):
+        return bool(self_key) and any(
+            strip_clan(n).lower() == self_key for n in block)
+
     if len(clean) >= 2:
-        teams = orient_ocr_teams(
-            [clean[-2][:6], clean[-1][:6]], self_key)
+        blocks = [clean[-2], clean[-1]]
+        if self_key and not any(has_self(b) for b in blocks):
+            return {"action": "no-lobby", "reason": "self-absent",
+                    "key": None, "teams": None, "names": names}
+        if any(len(b) > 3 for b in blocks):
+            return {"action": "unusable", "reason": "oversized",
+                    "key": None, "teams": None, "names": names}
+        teams = orient_ocr_teams(blocks, self_key)
     elif len(clean) == 1:
         group = clean[0]
-        has_self = self_key and any(
-            strip_clan(n).lower() == self_key for n in group)
-        if has_self and 2 <= len(group) <= 3:
+        if has_self(group) and 2 <= len(group) <= 3:
             # Only your block read: a DS team is at most 3.
             teams = [group[:3], []]
         elif len(names) < 2:
-            return {"action": "no-lobby", "key": None,
+            return {"action": "no-lobby", "reason": None, "key": None,
                     "teams": None, "names": names}
+        elif self_key and not has_self(group):
+            return {"action": "no-lobby", "reason": "self-absent",
+                    "key": None, "teams": None, "names": names}
         else:
-            return {"action": "unusable", "key": None,
-                    "teams": None, "names": names}
+            return {"action": "unusable", "reason": "oversized",
+                    "key": None, "teams": None, "names": names}
     else:
-        return {"action": "no-lobby", "key": None,
+        return {"action": "no-lobby", "reason": None, "key": None,
                 "teams": None, "names": names}
     key = "|".join(",".join(strip_clan(n).lower() for n in block)
                    for block in teams)
     return {"action": "unchanged" if key == prev_key else "apply",
-            "key": key, "teams": teams, "names": names}
+            "reason": None, "key": key, "teams": teams, "names": names}
 
 
 def feed_should_yield_to_watch(watch_active, watch_has_roster):
@@ -3077,25 +3127,46 @@ def main():
                 f"({len(decision['names'])} players). Fix OCR "
                 "misreads in the manual box; watch keeps updating.")
         elif decision["action"] == "no-lobby":
+            self_absent = decision.get("reason") == "self-absent"
             if screen_watch["has_roster"]:
                 screen_watch["has_roster"] = False
                 screen_watch["applied_key"] = None
                 screen_watch["session"] = None
                 screen_status.set(
+                    f"👁 Watching — read {len(decision['names'])} "
+                    f"names at {when} but yours wasn't among them "
+                    "(menu screen, someone else's lobby, or OCR "
+                    "misread your name), so nothing was applied. "
+                    "Keeping the last roster; the feed can take "
+                    "over again." if self_absent else
                     f"👁 Watching — no lobby roster on screen {when} "
                     "(in game or menu?). Keeping the last roster; "
                     "the feed can take over again.")
-            elif screen_watch["last_action"] != "no-lobby":
+            elif screen_watch["last_action"] != (
+                    decision["action"], decision.get("reason")):
                 screen_status.set(
+                    f"👁 Watching — read {len(decision['names'])} "
+                    "names but yours wasn't among them (menu "
+                    "screen, someone else's lobby, or OCR misread "
+                    "your name), so nothing was applied. The lobby "
+                    "feed still works." if self_absent else
                     "👁 Watching — no lobby roster seen yet. Keep "
                     "the Direct Strike lobby visible on screen.")
         elif decision["action"] == "unusable" \
-                and screen_watch["last_action"] != "unusable":
+                and screen_watch["last_action"] != (
+                    decision["action"], decision.get("reason")):
             screen_status.set(
                 f"👁 Watching — read {len(decision['names'])} names "
-                "but couldn't place the teams safely; nothing "
-                "applied. Keep the whole lobby roster visible.")
-        screen_watch["last_action"] = decision["action"]
+                + ("but a team block had more than 3 names "
+                   "(menu/settings text read as players, or a "
+                   "missed team split), so nothing was applied. "
+                   "The lobby feed still works. "
+                   if decision.get("reason") == "oversized" else
+                   "but couldn't place the teams safely; nothing "
+                   "applied. ")
+                + "Keep the whole lobby roster visible.")
+        screen_watch["last_action"] = (decision["action"],
+                                       decision.get("reason"))
 
     def stop_screen_watch(reason="manual", message=None):
         if not screen_watch["on"]:

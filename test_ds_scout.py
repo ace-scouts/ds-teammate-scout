@@ -1076,8 +1076,104 @@ assert ds.watch_roster_decision(None, [], "you")["action"] == "no-lobby"
 assert ds.watch_roster_decision(None, [["You"]], "you")["action"] == "no-lobby"
 # OCR groups feed the decision end-to-end (synthetic text)
 groups = ds._extract_ocr_teams(lobby_ocr)
-d5 = ds.watch_roster_decision(None, groups, "alpha")
+d5 = ds.watch_roster_decision(None, groups, "alphahost")
 assert d5["action"] == "apply" and len(d5["names"]) >= 4, d5
+# menu screen (Custom > Arcade tabs/sub-tabs + chrome): no roster,
+# never applied, watch must not block the feed with invented players
+menu_ocr = """CAMPAIGN
+CO-OP
+VERSUS
+CUSTOM
+COLLECTION
+REPLAYS
+LOBBIES
+MELEE
+ARCADE
+CAMPAIGNS
+BOOKMARKS
+SEARCH
+GENRES
+MOD
+MAP
+Direct Strike
+"""
+menu_groups = ds._extract_ocr_teams(menu_ocr)
+assert menu_groups == [], menu_groups
+assert ds.watch_roster_decision(None, menu_groups, "you")["action"] == \
+    "no-lobby"
+# names read but self absent (menu / someone else's lobby / misread):
+# do not apply even when the blocks look like a clean 3v3
+d6 = ds.watch_roster_decision(
+    None, [["Alpha", "Bravo", "Charlie"], ["Delta", "Echo", "Foxtrot"]],
+    "you")
+assert d6["action"] == "no-lobby" and d6["reason"] == "self-absent", d6
+# 6-name blocks (settings/menu pollution) never apply, never sliced
+d7 = ds.watch_roster_decision(
+    None, [["You", "A", "B", "C", "D", "E"], ["F", "G", "H", "I", "J", "K"]],
+    "you")
+assert d7["action"] == "unusable" and d7["reason"] == "oversized", d7
+# normal 3v3 with self still applies, orientation preserved
+d8 = ds.watch_roster_decision(
+    None, [["Alpha", "You", "Bravo"], ["Charlie", "Delta", "Echo"]], "you")
+assert d8["action"] == "apply" and d8["teams"] == [
+    ["Alpha", "You", "Bravo"], ["Charlie", "Delta", "Echo"]], d8
+# real lobby with Settings panel interleaved in OCR reading order:
+# exact 3v1 roster or unusable — never a 6-man team. (Pending..)
+# player must survive extraction; settings chrome must not.
+settings_lobby_ocr = """CAMPAIGN
+VERSUS
+CUSTOM
+REPLAYS
+LOBBIES
+ARCADE
+CAMPAIGNS
+Team 1
+HostPlayer(Host)
+Settings
+Mode
+ndard
+<CLAN> You
+Standard
+Units
+MatePlayer
+Game Server
+Eastern
+Team 2
+PendingPlayer (Pending..)
+EMPTY
+EMPTY
+Premium
+Content
+BOOKMARKS
+"""
+sl_groups = ds._extract_ocr_teams(settings_lobby_ocr)
+sl = ds.watch_roster_decision(None, sl_groups, "you")
+assert sl["action"] == "apply", sl
+assert sl["teams"] == [["HostPlayer", "<CLAN> You", "MatePlayer"],
+                       ["PendingPlayer"]], sl
+# same lobby with a race-dropdown misread ("Randorr") polluting the
+# block: oversized -> rejected whole, feed keeps working
+polluted = settings_lobby_ocr.replace("Mode\n", "Randorr\nMode\n")
+pl = ds.watch_roster_decision(
+    None, ds._extract_ocr_teams(polluted), "you")
+assert pl["action"] == "unusable" and pl["reason"] == "oversized", pl
+# zero real ratings (winrate estimates only): verdict can't judge AND
+# no stay/leave score, no win % — the two lines must not contradict
+unrated_mine = [gp("You", None, winrate="72.0%"),
+                gp("MateA", None, winrate="58.0%"),
+                gp("MateB", None, winrate="50.0%")]
+unrated_opp = [gp("OppA", None, winrate="28.0%"),
+               gp("OppB", None, winrate="42.0%"),
+               gp("OppC", None, winrate="44.0%")]
+um = ds.lobby_metrics(unrated_mine, unrated_opp, use_lanes=True)
+assert um["score"] is None and um["win_pct"] is None, um
+assert "unknown (too few ratings)" in ds.format_lobby_metrics(um)
+assert "can't judge" in ds.verdict(unrated_mine, unrated_opp)
+# only YOUR rating in: verdict must not claim "no ratings"
+only_self = [gp("You", 6109), gp("MateA", None), gp("MateB", None)]
+assert ds.verdict(only_self, unrated_opp).startswith(
+    "Only your rating found so far"), ds.verdict(only_self, unrated_opp)
+assert "No ratings" not in ds.verdict(only_self, unrated_opp)
 
 print("offline tests: ALL PASS")
 print("sample verdict:", v)
