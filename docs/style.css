@@ -157,6 +157,10 @@ td.flags { white-space: normal; min-width: 180px; font-size: 13px; }
 .manual textarea { width: 100%; margin-bottom: 8px; }
 .manual button { margin-right: 6px; }
 .manual .hint { margin: 8px 0 0; }
+.screen-scan-status {
+  color: var(--accent); font-weight: 700; margin: 8px 0 0;
+  min-height: 1.2em;
+}
 .settings summary { cursor: pointer; font-weight: 700; }
 .settings input[type="text"] { max-width: 100%; }
 dialog {

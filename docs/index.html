@@ -5,7 +5,12 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>DS Teammate Scout</title>
 <meta name="description" content="Pre-game Direct Strike lobby scouting for StarCraft II — teammate/opponent ratings, lane matchups, ban list, before the match starts.">
-<link rel="stylesheet" href="style.css">
+<!-- Cache-busting: GitHub Pages serves Cache-Control max-age=600 and
+     index.html / app.js / style.css cache independently, so without a
+     version query users can get new HTML with stale JS/CSS for up to
+     10 minutes (a button with no handler, etc.). Bump ?v= on BOTH
+     asset references below on EVERY docs/ change. -->
+<link rel="stylesheet" href="style.css?v=20261222a">
 </head>
 <body>
 <header>
@@ -107,6 +112,7 @@
       placeholder="TeammateOne&#10;TeammateTwo&#10;&#10;OpponentOne&#10;OpponentTwo"></textarea>
     <button id="manual-lookup" type="button">Look up manual names</button>
     <button id="screen-scan" type="button">📷 Scan my screen</button>
+    <p id="screen-scan-status" class="screen-scan-status" role="status"></p>
     <p class="hint" id="screen-scan-hint">Feed lagging, hosting, or in a
     private lobby? <strong>Scan my screen</strong> grabs one frame of the
     StarCraft II window you pick and reads the roster names instantly —
@@ -173,6 +179,6 @@
   Stats can be incomplete or stale; use your own judgment in lobbies.</p>
 </footer>
 
-<script src="app.js"></script>
+<script src="app.js?v=20261222a"></script>
 </body>
 </html>

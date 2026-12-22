@@ -279,7 +279,12 @@ Honest differences from the desktop app:
 
 Source is in [`docs/`](docs/) (`index.html` + `style.css` + `app.js`,
 no build step; Tesseract.js is the only external load, lazy, for
-screen scan), served by GitHub Pages from this repo.
+screen scan), served by GitHub Pages from this repo. **Maintainers:**
+GitHub Pages serves `Cache-Control: max-age=600` and the three files
+cache independently, so bump the `?v=` query on both asset references
+in `docs/index.html` (`style.css?v=…`, `app.js?v=…`) on **every**
+`docs/` change — otherwise users can get new HTML with stale JS/CSS
+for up to 10 minutes.
 
 ## Fallbacks
 

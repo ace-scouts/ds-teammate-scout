@@ -713,6 +713,36 @@ function findFeedTagMatches(items, query, preferredRegionId = DEFAULT_REGION_ID)
     a.tag.localeCompare(b.tag));
 }
 
+// ---------------------------------------------------------- screen scan
+const SCREEN_PICKER_TIMEOUT_MS = 60000; // picker never settles -> reset
+function screenCaptureErrorText(e) {
+  // User-facing text for a getDisplayMedia rejection. Browsers report
+  // BOTH user-cancel and permission/policy denial as NotAllowedError
+  // (AbortError in some), so the two can't be told apart reliably —
+  // never claim "cancelled" as fact; show the error name/message and
+  // cover both cases. Always returns something visible.
+  const name = (e && e.name) || "Error";
+  const message = (e && e.message) || String(e || "unknown error");
+  if (name === "NotAllowedError" || name === "AbortError") {
+    return `📷 Screen picker closed without sharing (${name}: ` +
+      `${message}). If you didn't cancel it, check this site's ` +
+      "screen-capture permission in your browser and try again — " +
+      "or paste/drop a lobby screenshot onto this page instead.";
+  }
+  if (name === "NotFoundError" || name === "OverconstrainedError") {
+    return `📷 No capturable screen/window found (${name}: ` +
+      `${message}). Paste/drop a lobby screenshot instead, or use ` +
+      "manual names.";
+  }
+  if (name === "NotReadableError") {
+    return `📷 Screen capture was blocked (${name}: ${message}) — ` +
+      "another app may be holding the display. Try again, or " +
+      "paste/drop a lobby screenshot instead.";
+  }
+  return `📷 Screen capture failed (${name}: ${message}). ` +
+    "Paste/drop a lobby screenshot instead, or use manual names.";
+}
+
 // ---------------------------------------------------------------- OCR names
 /* Candidate player names from raw OCR text (lobby screenshot).
  * Port of extract_names_from_ocr / extract_teams_from_ocr in
@@ -1641,6 +1671,7 @@ if (typeof document !== "undefined") {
     sound: $("sound-toggle"), manual: $("manual-names"),
     manualLookup: $("manual-lookup"), region: $("region"),
     screenScan: $("screen-scan"), screenScanHint: $("screen-scan-hint"),
+    screenScanStatus: $("screen-scan-status"),
     proxy: $("proxy"), proxySave: $("proxy-save"),
     proxyReset: $("proxy-reset"), banDialog: $("ban-dialog"),
     banEntries: $("ban-entries"), banAddName: $("ban-add-name"),
@@ -1670,6 +1701,14 @@ if (typeof document !== "undefined") {
     selfNameFromBattletag(config.battletag));
 
   const setStatus = (text) => { els.status.textContent = text; };
+  function setScreenScanStatus(text) {
+    // Screen-scan feedback goes to the main status line AND mirrored
+    // next to the button: #status sits far above the manual-names
+    // section, so a user who just clicked down there would never see
+    // it change (live-tested Dec 22, 2026: "does nothing I can see").
+    setStatus(text);
+    if (els.screenScanStatus) els.screenScanStatus.textContent = text;
+  }
   function refreshScanStatus() {
     els.scanStatus.textContent = scanStatusLine(
       scanningOn, lastScanSummary, formatFeedAge(lastFeedObservedAt));
@@ -1680,10 +1719,14 @@ if (typeof document !== "undefined") {
   }
   function noteFeedPayload(payload) {
     // Every feed fetch (watcher + finder) feeds the age indicator and
-    // the poll scheduler, whoever fetched it.
-    lastFeedObservedAt = feedObservedAt(payload, config.region_id);
-    feedScheduler.observe(
-      lastFeedObservedAt === null ? null : lastFeedObservedAt / 1000);
+    // the poll scheduler, whoever fetched it. A payload without a
+    // usable timestamp doesn't erase the last known snapshot time —
+    // the age just keeps counting up, which is the honest reading.
+    const observedAt = feedObservedAt(payload, config.region_id);
+    if (observedAt !== null) {
+      lastFeedObservedAt = observedAt;
+      feedScheduler.observe(observedAt / 1000);
+    }
     refreshScanStatus();
   }
   // Keep the age counting up between polls (idle polls may be ~a
@@ -2006,6 +2049,7 @@ if (typeof document !== "undefined") {
     "https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js";
   let tesseractWorkerPromise = null;
   let screenScanBusy = false;
+  let screenScanGeneration = 0; // invalidates a timed-out picker
 
   function loadTesseract() {
     if (window.Tesseract) return Promise.resolve(window.Tesseract);
@@ -2021,11 +2065,14 @@ if (typeof document !== "undefined") {
     });
   }
   async function ocrCanvas(canvas) {
+    console.debug("[screen-scan] OCR start",
+                  `${canvas.width}x${canvas.height}`);
     const Tesseract = await loadTesseract();
     const logger = (m) => {
       if (m && m.status === "recognizing text" &&
           typeof m.progress === "number") {
-        setStatus(`📷 Reading names… ${Math.round(m.progress * 100)}%`);
+        setScreenScanStatus(
+          `📷 Reading names… ${Math.round(m.progress * 100)}%`);
       }
     };
     if (!tesseractWorkerPromise) {
@@ -2038,12 +2085,15 @@ if (typeof document !== "undefined") {
     }
     const worker = await tesseractWorkerPromise;
     const { data } = await worker.recognize(canvas);
-    return (data && data.text) || "";
+    const text = (data && data.text) || "";
+    console.debug("[screen-scan] OCR done,",
+                  `${text.length} chars of text`);
+    return text;
   }
   function applyOcrText(text) {
     const names = extractNamesFromOcr(text);
     if (!names.length) {
-      setStatus("📷 No candidate names found in that image — make " +
+      setScreenScanStatus("📷 No candidate names found in that image — make " +
                 "sure the lobby roster is visible, or type names " +
                 "in the manual box.");
       return;
@@ -2061,94 +2111,165 @@ if (typeof document !== "undefined") {
       els.manual.value = ordered[0].join("\n") + "\n\n" +
         ordered[1].join("\n");
       lookupManualNames();
-      setStatus(`📷 OCR found ${names.length} names, teams split — ` +
+      setScreenScanStatus(`📷 OCR found ${names.length} names, teams split — ` +
                 "looking up. Fix any misreads in the manual box and " +
                 "re-look-up.");
     } else {
       // No team headers read: don't guess the split (everyone would
       // render as your team). Fill the box and let the user split.
       els.manual.value = names.join("\n");
-      setStatus(`📷 OCR found ${names.length} names but couldn't ` +
+      setScreenScanStatus(`📷 OCR found ${names.length} names but couldn't ` +
                 "read the team split — add a blank line between " +
                 "teams in the manual box, then Look up.");
     }
     els.manual.scrollIntoView({ behavior: "smooth", block: "nearest" });
   }
+  function screenScanReset(generation) {
+    // Only the current scan may clear the busy state; a timed-out
+    // picker settling late must not unlock a newer scan.
+    if (generation !== undefined &&
+        generation !== screenScanGeneration) return;
+    screenScanBusy = false;
+    els.screenScan.disabled = false;
+  }
   async function ocrImageBlob(blob) {
-    if (screenScanBusy) return;
+    console.debug("[screen-scan] image paste/drop received");
+    if (screenScanBusy) {
+      setScreenScanStatus("📷 A screen scan is already running — " +
+                          "wait for it to finish, then try again.");
+      return;
+    }
+    const generation = ++screenScanGeneration;
     screenScanBusy = true;
     els.screenScan.disabled = true;
     try {
-      setStatus("📷 Loading OCR engine (first use only)…");
+      setScreenScanStatus("📷 Loading OCR engine (first use only)…");
       const bitmap = await createImageBitmap(blob);
       const canvas = document.createElement("canvas");
       canvas.width = bitmap.width;
       canvas.height = bitmap.height;
       canvas.getContext("2d").drawImage(bitmap, 0, 0);
       if (bitmap.close) bitmap.close();
+      console.debug("[screen-scan] image frame",
+                    `${canvas.width}x${canvas.height}`);
       applyOcrText(await ocrCanvas(canvas));
     } catch (e) {
-      setStatus(`📷 Screen scan failed (${e.message}). ` +
-                "Manual name entry below still works.");
+      console.warn("[screen-scan] image OCR failed", e);
+      setScreenScanStatus(
+        `📷 Screen scan failed (${(e && e.name) || "Error"}: ` +
+        `${(e && e.message) || e}). Manual name entry below ` +
+        "still works.");
     } finally {
-      screenScanBusy = false;
-      els.screenScan.disabled = false;
+      screenScanReset(generation);
     }
   }
   async function scanScreen() {
-    if (screenScanBusy) return;
-    if (!navigator.mediaDevices ||
-        !navigator.mediaDevices.getDisplayMedia) {
-      setStatus("📷 Screen capture isn't available in this browser " +
-                "(needs HTTPS + a desktop browser). Paste or drop " +
-                "a screenshot instead, or use manual names.");
+    console.debug("[screen-scan] button clicked, busy =",
+                  screenScanBusy);
+    if (screenScanBusy) {
+      setScreenScanStatus("📷 A screen scan is already running — " +
+                          "wait for it to finish, then try again.");
       return;
     }
+    if (!navigator.mediaDevices ||
+        !navigator.mediaDevices.getDisplayMedia) {
+      console.warn("[screen-scan] getDisplayMedia unavailable");
+      setScreenScanStatus(
+        "📷 Screen capture isn't available in this browser " +
+        "(needs HTTPS + a desktop browser). Paste or drop " +
+        "a screenshot instead, or use manual names.");
+      return;
+    }
+    const generation = ++screenScanGeneration;
+    screenScanBusy = true;
+    els.screenScan.disabled = true;
+    // Visible feedback BEFORE the picker call, in the same frame as
+    // the click: a click must never look like it did nothing.
+    setScreenScanStatus("📷 Opening screen picker — pick your " +
+                        "StarCraft II window…");
     let stream;
+    let pickerSettled = false;
+    // Safety net: in some browsers the picker promise never settles
+    // (focus lost, picker dismissed by the OS). Without this the
+    // busy flag would eat every later click silently.
+    const pickerTimer = setTimeout(() => {
+      if (pickerSettled || generation !== screenScanGeneration) return;
+      console.warn("[screen-scan] picker did not settle in",
+                   SCREEN_PICKER_TIMEOUT_MS, "ms — resetting");
+      screenScanGeneration += 1; // invalidate the pending picker
+      screenScanReset();
+      setScreenScanStatus(
+        "📷 The screen picker didn't respond — scan reset. " +
+        "Click 📷 Scan my screen again, or paste/drop a lobby " +
+        "screenshot onto this page instead.");
+    }, SCREEN_PICKER_TIMEOUT_MS);
     try {
       stream = await navigator.mediaDevices.getDisplayMedia({
         video: { frameRate: 5 }, audio: false,
       });
     } catch (e) {
-      // Cancelling the picker is not an error.
-      setStatus(e && (e.name === "NotAllowedError" ||
-                      e.name === "AbortError")
-        ? "📷 Screen scan cancelled."
-        : `📷 Screen capture failed (${e.message}). ` +
-          "Paste/drop a screenshot or use manual names.");
+      pickerSettled = true;
+      clearTimeout(pickerTimer);
+      console.warn("[screen-scan] picker rejected",
+                   (e && e.name) || e, (e && e.message) || "");
+      screenScanReset(generation);
+      if (generation === screenScanGeneration) {
+        setScreenScanStatus(screenCaptureErrorText(e));
+      }
       return;
     }
-    screenScanBusy = true;
-    els.screenScan.disabled = true;
+    pickerSettled = true;
+    clearTimeout(pickerTimer);
+    if (generation !== screenScanGeneration) {
+      // Timed out while the picker was open and it resolved late:
+      // stop sharing immediately, don't touch the newer state.
+      console.warn("[screen-scan] picker resolved after timeout; " +
+                   "stopping tracks");
+      stream.getTracks().forEach((track) => track.stop());
+      return;
+    }
+    console.debug("[screen-scan] picker resolved, tracks =",
+                  stream.getTracks().length);
     try {
-      setStatus("📷 Grabbing one frame…");
+      setScreenScanStatus("📷 Grabbing one frame…");
       const video = document.createElement("video");
       video.muted = true;
       video.srcObject = stream;
       await video.play();
-      // Wait for an actual frame before drawing.
-      if (video.requestVideoFrameCallback) {
-        await new Promise((resolve) =>
-          video.requestVideoFrameCallback(resolve));
-      } else {
-        await new Promise((resolve) => setTimeout(resolve, 300));
-      }
+      // Wait for an actual frame before drawing, but never forever:
+      // a minimized/occluded window may never deliver one.
+      await Promise.race([
+        video.requestVideoFrameCallback
+          ? new Promise((resolve) =>
+              video.requestVideoFrameCallback(resolve))
+          : new Promise((resolve) => setTimeout(resolve, 300)),
+        new Promise((_, reject) => setTimeout(() => reject(new Error(
+          "no frame arrived from the shared window (is it " +
+          "minimized?)")), 5000)),
+      ]);
       const canvas = document.createElement("canvas");
       canvas.width = video.videoWidth;
       canvas.height = video.videoHeight;
+      if (!canvas.width || !canvas.height) {
+        throw new Error("shared window produced an empty frame");
+      }
       canvas.getContext("2d").drawImage(video, 0, 0);
       video.srcObject = null;
       // One frame only: stop sharing before OCR even starts.
       stream.getTracks().forEach((track) => track.stop());
-      setStatus("📷 Loading OCR engine (first use only)…");
+      console.debug("[screen-scan] frame grabbed",
+                    `${canvas.width}x${canvas.height}`);
+      setScreenScanStatus("📷 Loading OCR engine (first use only)…");
       applyOcrText(await ocrCanvas(canvas));
     } catch (e) {
-      setStatus(`📷 Screen scan failed (${e.message}). ` +
-                "Manual name entry below still works.");
+      console.warn("[screen-scan] frame/OCR failed", e);
+      setScreenScanStatus(
+        `📷 Screen scan failed (${(e && e.name) || "Error"}: ` +
+        `${(e && e.message) || e}). Manual name entry below ` +
+        "still works.");
     } finally {
       stream.getTracks().forEach((track) => track.stop());
-      screenScanBusy = false;
-      els.screenScan.disabled = false;
+      screenScanReset(generation);
     }
   }
   els.screenScan.addEventListener("click", scanScreen);
@@ -2542,6 +2663,7 @@ if (typeof module !== "undefined" && module.exports) {
     scanStatusText, scanStatusLine, clearStatusText,
     parseFeedTimestamp, feedObservedAt, formatFeedAge, FeedPollScheduler,
     extractNamesFromOcr, extractTeamsFromOcr, OCR_STOPWORDS,
+    screenCaptureErrorText, SCREEN_PICKER_TIMEOUT_MS,
     regionName, finderQueryName, findFeedTagMatches, playerColor,
     playerFlags, verdict, rosterVerdict, estimateStrength, laneMatchups,
     laneText, laneSwapAdvice, lobbyMetrics, formatLobbyMetrics,
