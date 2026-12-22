@@ -279,4 +279,4 @@ or stale (see "Honest limits" above); use your own judgment in lobbies.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+GPL-3.0 — see [LICENSE](LICENSE).
