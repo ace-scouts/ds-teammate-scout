@@ -860,6 +860,83 @@ function feedShouldYieldToWatch(watchActive, watchHasRoster) {
   return Boolean(watchActive && watchHasRoster);
 }
 
+// ------------------------------------------------- game-start auto-off
+/* "Turn it off once a game starts — being kind to those APIs."
+ * The web version has no SC2 client API, so game start is inferred
+ * from sustained evidence, never one transient reading:
+ *  - Feed: a FULL lobby (seats taken >= capacity, or 6 players)
+ *    disappears and stays gone >=35s while sc2arcade's snapshot
+ *    clock advances >=25s past the last full sighting (so a stale
+ *    snapshot flicker can't trigger it). A lobby found again —
+ *    even not full — disarms: someone left, or a new lobby is
+ *    filling, and scanning should keep going.
+ *  - Watch: a full 6-name roster was on screen, then OCR reads
+ *    "no lobby" sustained >=20s (multiple reads; the forced
+ *    re-OCR interval shortens while this is pending).
+ * Either path returns "game-start" exactly once, then resets.
+ * Leaving a full lobby by hand also eventually triggers this —
+ * that is the kind-to-APIs point; one click turns scanning back on. */
+const GAME_START_FEED_GONE_MS = 35000;
+const GAME_START_FEED_SNAPSHOT_ADVANCE_MS = 25000;
+const GAME_START_WATCH_GONE_MS = 20000;
+class GameStartDetector {
+  constructor() { this.reset(); }
+  reset() {
+    this.feedArmed = false;       // full lobby seen in feed
+    this.feedGoneSince = null;    // first not-found after full
+    this.feedFullObservedAt = null;
+    this.watchArmed = false;      // full roster seen by watch OCR
+    this.watchGoneSince = null;   // first no-lobby after full
+  }
+  get pending() {
+    return this.watchGoneSince !== null || this.feedGoneSince !== null;
+  }
+  noteFeed({ found, playerCount = 0, seatsTaken = null,
+             seatsCapacity = null, observedAtMs = null,
+             nowMs = Date.now() } = {}) {
+    if (found) {
+      const full = (seatsCapacity && seatsTaken !== null &&
+                    seatsTaken >= seatsCapacity) || playerCount >= 6;
+      this.feedArmed = Boolean(full);
+      this.feedGoneSince = null;
+      if (full) this.feedFullObservedAt = observedAtMs;
+      return null;
+    }
+    if (!this.feedArmed) return null;
+    if (this.feedGoneSince === null) this.feedGoneSince = nowMs;
+    const snapshotAdvanced = observedAtMs === null ||
+      this.feedFullObservedAt === null ||
+      observedAtMs - this.feedFullObservedAt >=
+        GAME_START_FEED_SNAPSHOT_ADVANCE_MS;
+    if (nowMs - this.feedGoneSince >= GAME_START_FEED_GONE_MS &&
+        snapshotAdvanced) {
+      this.reset();
+      return "game-start";
+    }
+    return null;
+  }
+  noteWatch({ action, namesCount = 0, nowMs = Date.now() } = {}) {
+    if (action === "apply" || action === "unchanged") {
+      if (namesCount >= 6) {
+        this.watchArmed = true;
+        this.watchGoneSince = null;
+      } else if (action === "apply") {
+        // Roster shrank / new partial lobby: not a game start.
+        this.watchArmed = false;
+        this.watchGoneSince = null;
+      }
+      return null;
+    }
+    if (action !== "no-lobby" || !this.watchArmed) return null;
+    if (this.watchGoneSince === null) this.watchGoneSince = nowMs;
+    if (nowMs - this.watchGoneSince >= GAME_START_WATCH_GONE_MS) {
+      this.reset();
+      return "game-start";
+    }
+    return null;
+  }
+}
+
 // ---------------------------------------------------------------- OCR names
 /* Candidate player names from raw OCR text (lobby screenshot).
  * Port of extract_names_from_ocr / extract_teams_from_ocr in
@@ -1397,13 +1474,26 @@ if (typeof document !== "undefined") {
   const config = configStore.load();
   config.battletag = config.battletag || "";
   config.region_id = config.region_id ?? DEFAULT_REGION_ID;
-  config.scanning = configBool(config, "scanning", true);
+  // Scanning is opt-in: OFF until manually turned on (kind to the
+  // community APIs; Josh, Dec 22, 2026). One-time migration: configs
+  // written before this stored scanning=true as the old default even
+  // if the user never touched the toggle, so force OFF once, then
+  // respect the persisted preference from then on.
+  if (!config.scanning_opt_in) {
+    config.scanning = false;
+    config.scanning_opt_in = true;
+  }
+  config.scanning = configBool(config, "scanning", false);
+  // Auto-off when a game starts (default ON, toggle in Settings).
+  config.auto_off_on_game_start = configBool(
+    config, "auto_off_on_game_start", true);
   config.sound_enabled = configBool(config, "sound_enabled", true);
   // Remembered screen-watch preference: the share picker itself can
   // never be pre-armed (platform rule), but one click re-arms.
   config.watch_preferred = configBool(config, "watch_preferred", false);
   config.proxy = config.proxy || ""; // "" = auto-detect
   const saveConfig = () => configStore.save(config);
+  saveConfig(); // persist defaults/migration (opt-in scanning)
 
   const banlist = new BanList(jsonStorage("ds-scout:banlist", { banned: [] }));
   const history = new PlayerHistory(jsonStorage("ds-scout:history", {}));
@@ -1803,6 +1893,7 @@ if (typeof document !== "undefined") {
     finderClose: $("finder-close"), finderStatus: $("finder-status"),
     finderResults: $("finder-results"),
     tagHint: $("tag-hint"), tagHintFind: $("tag-hint-find"),
+    autoOff: $("auto-off"),
   };
   let scanningOn = config.scanning;
   let rosterSource = "none"; // lobby | manual | watch | none
@@ -1820,6 +1911,7 @@ if (typeof document !== "undefined") {
   let noLobbyStreak = 0;       // consecutive scans with a tag, no lobby
   const alertTracker = new AlertTracker(
     selfNameFromBattletag(config.battletag));
+  const gameStartDetector = new GameStartDetector();
 
   const setStatus = (text) => { els.status.textContent = text; };
   function setScreenScanStatus(text) {
@@ -1993,6 +2085,18 @@ if (typeof document !== "undefined") {
       noteScan(result.found
         ? `last scan ${when} — lobby found (${result.player_count} players)`
         : `last scan ${when} — no lobby`);
+      if (config.auto_off_on_game_start &&
+          gameStartDetector.noteFeed({
+            found: result.found,
+            playerCount: result.player_count,
+            seatsTaken: result.seats_taken,
+            seatsCapacity: result.seats_capacity,
+            observedAtMs: result.feed_observed_at
+              ? result.feed_observed_at * 1000 : null,
+          }) === "game-start") {
+        autoOffOnGameStart("feed");
+        return true;
+      }
       if (feedShouldYieldToWatch(Boolean(watchState),
                                  Boolean(watchState &&
                                          watchState.hasRoster))) {
@@ -2106,19 +2210,39 @@ if (typeof document !== "undefined") {
   // ---------------------------------------------------------- controls
   function applyScanningUi() {
     els.toggle.textContent = scanningOn
-      ? "● Scanning: ON" : "○ Scanning: OFF";
-    els.toggle.className = "toggle " + (scanningOn ? "on" : "off");
+      ? "● Scanning: ON" : "○ Scanning: OFF — turn on to scout";
+    els.toggle.className = "toggle " + (scanningOn ? "on" : "off primary-action");
+    els.toggle.setAttribute("aria-pressed", String(scanningOn));
     refreshScanStatus();
   }
-  els.toggle.addEventListener("click", () => {
-    scanningOn = !scanningOn;
-    config.scanning = scanningOn;
+  function setScanning(on, statusText) {
+    scanningOn = on;
+    config.scanning = on;
     saveConfig();
     applyScanningUi();
-    setStatus(scanningOn
-      ? `Scanning ON — polling lobby feed every ${LOBBY_POLL_SECONDS}s.`
-      : "Scanning OFF — no auto-polling. 🔍 Scan lobby now still works one-shot.");
+    if (statusText) setStatus(statusText);
     wake();
+  }
+  function autoOffOnGameStart(source) {
+    // Game started: stop polling/watching (kind to the APIs). The
+    // roster stays on screen; scanning/watch re-arm with one click
+    // next lobby. Watch preference is kept so its button offers
+    // re-arm. Persisted scanning goes OFF too — opt-in every time.
+    const wasWatching = Boolean(watchState);
+    if (watchState) stopWatch("game-start",
+      "👁 Game started — screen watch stopped. Click " +
+      "👁 Watch my screen next lobby to re-arm.");
+    setScanning(false,
+      `🎮 Game started (detected via ${source}) — scanning` +
+      `${wasWatching ? " and screen watch" : ""} turned OFF to be ` +
+      "kind to the APIs. Turn ● Scanning back on next lobby.");
+    console.debug("[game-start] auto-off via", source);
+  }
+  els.toggle.addEventListener("click", () => {
+    setScanning(!scanningOn, scanningOn
+      ? "Scanning OFF — no auto-polling. 🔍 Scan lobby now still works one-shot."
+      : `Scanning ON — polling lobby feed every ${LOBBY_POLL_SECONDS}s. ` +
+        "It turns itself off when your game starts (Settings).");
   });
   els.scanNow.addEventListener("click", manualScan);
   document.addEventListener("keydown", (e) => {
@@ -2450,6 +2574,7 @@ if (typeof document !== "undefined") {
       navigator.mediaDevices.getDisplayMedia);
     els.screenWatch.disabled = !captureAvailable;
     els.screenScan.disabled = !captureAvailable || Boolean(watchState);
+    els.screenWatch.setAttribute("aria-pressed", String(Boolean(watchState)));
     if (watchState) {
       els.screenWatch.textContent = "⏹ Stop watching my screen";
       els.screenWatch.className = "toggle on";
@@ -2532,6 +2657,13 @@ if (typeof document !== "undefined") {
         "Make sure the whole lobby roster is visible.");
     }
     w.lastAction = decision.action;
+    if (config.auto_off_on_game_start &&
+        gameStartDetector.noteWatch({
+          action: decision.action,
+          namesCount: decision.names.length,
+        }) === "game-start") {
+      autoOffOnGameStart("screen watch");
+    }
   }
   function maybeWatchOcr(w) {
     if (watchState !== w || w.ocrBusy) return;
@@ -2546,7 +2678,12 @@ if (typeof document !== "undefined") {
       console.warn("[screen-watch] signature failed", e);
       return;
     }
-    const forced = now - w.lastOcrAt >= WATCH_FORCE_OCR_MS;
+    // While a possible game start is pending (full roster vanished),
+    // re-OCR sooner so the sustained-evidence check confirms in
+    // ~20s instead of waiting out the 30s forced interval.
+    const forceMs = gameStartDetector.pending
+      ? 10000 : WATCH_FORCE_OCR_MS;
+    const forced = now - w.lastOcrAt >= forceMs;
     if (!forced && !frameChanged(signature, w.lastSignature)) return;
     w.ocrBusy = true; // one OCR at a time; frames drop while busy
     const canvas = grabFrameCanvas(w.video);
@@ -3066,6 +3203,17 @@ if (typeof document !== "undefined") {
   });
 
   // ---------------------------------------------------------- settings
+  if (els.autoOff) {
+    els.autoOff.checked = config.auto_off_on_game_start;
+    els.autoOff.addEventListener("change", () => {
+      config.auto_off_on_game_start = els.autoOff.checked;
+      saveConfig();
+      if (!config.auto_off_on_game_start) gameStartDetector.reset();
+      setStatus(config.auto_off_on_game_start
+        ? "Auto-off ON — scanning/watch stop when your game starts."
+        : "Auto-off OFF — scanning keeps polling during games.");
+    });
+  }
   els.region.value = String(config.region_id);
   els.region.addEventListener("change", () => {
     config.region_id = parseInt(els.region.value, 10);
@@ -3119,7 +3267,9 @@ if (typeof document !== "undefined") {
   } else if (scanningOn) {
     setStatus("Watching for your lobby…");
   } else {
-    setStatus("Scanning OFF — 🔍 Scan lobby now for a one-shot scan.");
+    setStatus("Scanning is OFF (opt-in, kind to the APIs) — click " +
+              "○ Scanning: OFF above to start scouting, or 🔍 Scan " +
+              "lobby now for a one-shot scan.");
   }
   watch();
 }
@@ -3139,7 +3289,8 @@ if (typeof module !== "undefined" && module.exports) {
     screenCaptureErrorText, SCREEN_PICKER_TIMEOUT_MS,
     displayMediaConstraints, frameSignature, frameChangeRatio,
     frameChanged, orientOcrTeams, watchRosterDecision,
-    feedShouldYieldToWatch,
+    feedShouldYieldToWatch, GameStartDetector,
+    GAME_START_FEED_GONE_MS, GAME_START_WATCH_GONE_MS,
     WATCH_FRAME_INTERVAL_MS, WATCH_FORCE_OCR_MS, WATCH_CHANGE_RATIO,
     regionName, finderQueryName, findFeedTagMatches, playerColor,
     playerFlags, verdict, rosterVerdict, estimateStrength, laneMatchups,

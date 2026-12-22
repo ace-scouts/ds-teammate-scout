@@ -10,7 +10,7 @@
      version query users can get new HTML with stale JS/CSS for up to
      10 minutes (a button with no handler, etc.). Bump ?v= on BOTH
      asset references below on EVERY docs/ change. -->
-<link rel="stylesheet" href="style.css?v=20261222b">
+<link rel="stylesheet" href="style.css?v=20261222c">
 </head>
 <body>
 <header>
@@ -20,16 +20,20 @@
 </header>
 
 <main>
-  <section class="controls" aria-label="Controls">
+  <section class="controls" aria-label="Lobby feed controls">
+    <h2 class="section-title">Lobby feed</h2>
     <label class="tag-label">BattleTag
       <input id="battletag" type="text" size="16" placeholder="YourName#1234"
              autocomplete="off" spellcheck="false">
     </label>
-    <button id="scan-toggle" type="button" class="toggle on">● Scanning: ON</button>
+    <button id="scan-toggle" type="button" class="toggle off primary-action"
+            aria-pressed="false">○ Scanning: OFF — turn on to scout</button>
     <button id="scan-now" type="button" class="primary">🔍 Scan lobby now (F5)</button>
     <button id="clear" type="button">🧹 Clear</button>
   </section>
-  <p class="hint">Enter your BattleTag (<code>Name#1234</code>) and join a
+  <p class="hint"><strong>Scanning starts OFF</strong> — turn it on when
+  you're lobby-hunting (kind to the community APIs); it turns itself off
+  when your game starts. Enter your BattleTag (<code>Name#1234</code>) and join a
   <strong>public</strong> Direct Strike lobby. Note: the number sc2arcade lists
   for you (your "feed tag") can differ from your Battle.net number — matching
   falls back to the name part, so either form works.
@@ -69,7 +73,9 @@
   </div>
 
   <section class="screen-controls" aria-label="Screen watch and scan">
-    <button id="screen-watch" type="button" class="toggle off">👁 Watch my screen</button>
+    <h2 class="section-title">Your screen (instant — no feed lag)</h2>
+    <button id="screen-watch" type="button" class="toggle off"
+            aria-pressed="false">👁 Watch my screen</button>
     <button id="screen-scan" type="button">📷 Scan my screen</button>
     <p id="screen-scan-status" class="screen-scan-status" role="status"></p>
     <p class="hint" id="screen-scan-hint">Feed lagging, hosting, or in a
@@ -107,8 +113,10 @@
         </tr>
       </thead>
       <tbody id="roster-body">
-        <tr class="empty"><td colspan="11">No lobby yet — join a public
-        Direct Strike lobby, or use manual names below.</td></tr>
+        <tr class="empty"><td colspan="11">No roster yet. Turn
+        <strong>Scanning</strong> on above and join a public Direct
+        Strike lobby — or 👁 Watch my screen, or type manual names
+        below.</td></tr>
       </tbody>
     </table>
   </div>
@@ -132,7 +140,12 @@
   </section>
 
   <details class="settings" id="settings">
-    <summary>⚙ Settings (region, CORS proxy)</summary>
+    <summary>⚙ Settings (region, auto-off, CORS proxy)</summary>
+    <p>
+      <label><input id="auto-off" type="checkbox" checked>
+      Turn scanning/watch off when my game starts
+      (kind to the APIs)</label>
+    </p>
     <p>
       <label>Region
         <select id="region">
@@ -189,6 +202,6 @@
   Stats can be incomplete or stale; use your own judgment in lobbies.</p>
 </footer>
 
-<script src="app.js?v=20261222b"></script>
+<script src="app.js?v=20261222c"></script>
 </body>
 </html>

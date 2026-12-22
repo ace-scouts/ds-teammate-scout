@@ -199,3 +199,28 @@ footer a, .settings a { color: var(--accent); }
   .controls button, .ban-controls button { flex: 1 1 auto; }
   table { min-width: 680px; }
 }
+
+/* UX cleanup (Dec 22, 2026): clearer hierarchy + accessibility.
+   Section titles name each control group; the next action a user
+   should take (turn scanning on) is visually primary; every
+   interactive element has a visible focus ring and a >=40px touch
+   target; motion respects prefers-reduced-motion. */
+.section-title {
+  flex-basis: 100%; margin: 0 0 2px; font-size: 12px;
+  letter-spacing: .12em; text-transform: uppercase; color: var(--muted);
+}
+button { min-height: 40px; }
+button.primary-action {
+  background: var(--accent-dark); color: #fff;
+  box-shadow: 0 0 0 2px rgba(77, 163, 255, .35);
+}
+button:focus-visible, input:focus-visible, select:focus-visible,
+textarea:focus-visible, summary:focus-visible, a:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 2px;
+}
+.verdict { min-height: 1.3em; }
+.settings label { cursor: pointer; }
+.settings input[type="checkbox"] { width: 18px; height: 18px; vertical-align: -3px; }
+@media (prefers-reduced-motion: reduce) {
+  * { scroll-behavior: auto !important; transition: none !important; }
+}
