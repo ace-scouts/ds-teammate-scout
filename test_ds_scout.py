@@ -158,6 +158,114 @@ try:
 finally:
     ds.dsr_search, ds.dsr_get = real_search, real_get
 
+# --- negative results: short TTL; errors: never cached as not-found ---
+import json, time
+now = time.time()
+assert ds.cache_entry_fresh({"found": True, "_ts": now - 11 * 3600}, now)
+assert not ds.cache_entry_fresh({"found": True, "_ts": now - 13 * 3600}, now)
+assert ds.cache_entry_fresh({"found": False, "_ts": now - 9 * 60}, now)
+assert not ds.cache_entry_fresh({"found": False, "_ts": now - 11 * 60}, now)
+assert not ds.cache_entry_fresh(
+    {"found": False, "error": "HTTP 401", "_ts": now}, now)
+assert not ds.cache_entry_fresh(None, now)
+assert not ds.cache_entry_fresh("junk", now)
+assert ds.player_flags({"found": False, "error": "HTTP 401"}) == \
+    ["⚠ lookup failed — will retry"]
+
+neg_calls = {"search": 0}
+def neg_then_found(query):
+    neg_calls["search"] += 1
+    if neg_calls["search"] <= 2:  # both constrained + plain search: nobody
+        return []
+    return [{"id": "77", "name": "Ghost", "region": "na", "rating": 4000,
+             "position": "#100", "games": 500, "winrate": "55%",
+             "played_last": "2026-12-21", "hours": "100"}]
+ds.dsr_search = neg_then_found
+try:
+    ghost = scout.lookup_fast("Ghost#123")
+    assert ghost["found"] is False and neg_calls["search"] == 2, ghost
+    ghost = scout.lookup_fast("Ghost#123")  # fresh negative: cache hit
+    assert ghost["found"] is False and neg_calls["search"] == 2, ghost
+    # Age the negative past its short TTL: next lookup re-searches and
+    # self-heals instead of sticking "not on ds-rating" for 12h.
+    scout.cache["players"]["ghost"]["_ts"] -= ds.NEGATIVE_CACHE_TTL + 1
+    ghost = scout.lookup_fast("Ghost#123")
+    assert ghost["found"] is True and ghost["rating"] == 4000, ghost
+    assert neg_calls["search"] == 3, neg_calls
+
+    # A lookup ERROR raises and leaves nothing in the cache.
+    def boom(query):
+        raise RuntimeError("HTTP 401")
+    ds.dsr_search = boom
+    try:
+        scout.lookup_fast("ErrorGuy#123")
+        raise AssertionError("lookup_fast should have raised")
+    except RuntimeError:
+        pass
+    assert "errorguy" not in scout.cache["players"], scout.cache["players"]
+    ds.dsr_search = lambda q: [{"id": "78", "name": "ErrorGuy",
+        "region": "na", "rating": 4500, "position": "#50", "games": 600,
+        "winrate": "58%", "played_last": "2026-12-21", "hours": "100"}]
+    assert scout.lookup_fast("ErrorGuy#123")["found"] is True
+
+    # Error-shaped search responses are errors, not empty results.
+    ds.dsr_search = real_search
+    for bad in ('{"error": "proxy down"}', "not json", '{"players": {}}'):
+        ds.dsr_get = lambda url, bad=bad: bad
+        try:
+            ds.dsr_search("Ghost")
+            raise AssertionError(f"dsr_search accepted {bad!r}")
+        except Exception:
+            pass
+    ds.dsr_get = lambda url: '{"players": []}'
+    assert ds.dsr_search("Ghost") == []
+finally:
+    ds.dsr_search, ds.dsr_get = real_search, real_get
+
+# Poisoned cache file self-heals on load: stale negative + error entry
+# dropped, fresh negative + positive kept.
+poison_dir = tempfile.mkdtemp()
+with open(os.path.join(poison_dir, "cache.json"), "w") as fh:
+    json.dump({"players": {
+        "staleghost": {"found": False, "_ts": now - 3600},
+        "freshghost": {"found": False, "_ts": now},
+        "errorguy": {"found": False, "error": "HTTP 401", "_ts": now},
+        "veteran": {"found": True, "rating": 5000, "_ts": now - 3600},
+    }, "picks": {}}, fh)
+healed = ds.Scout(cache_path=os.path.join(poison_dir, "cache.json"),
+                  config_path=os.path.join(poison_dir, "config.json"))
+assert sorted(healed.cache["players"]) == ["freshghost", "veteran"], \
+    healed.cache["players"]
+
+# RosterScout: an errored row shows retry state and retries after backoff
+class FlakyStubScout:
+    def __init__(self):
+        self.calls = 0
+    def lookup_fast(self, raw):
+        self.calls += 1
+        if self.calls == 1:
+            raise RuntimeError("HTTP 401")
+        return {"query": raw, "name": ds.strip_clan(raw), "found": True,
+                "rating": 4500, "stage": "fast"}
+    def enrich(self, result):
+        return dict(result, stage="full")
+
+flaky = FlakyStubScout()
+flaky_roster = ds.RosterScout(flaky, lambda snap: None, max_workers=2)
+flaky_roster.set_roster({"Your team": ["Flaky#123"]})
+flaky_roster.wait_idle(timeout=10)
+entry = flaky_roster.snapshot()[0]
+assert entry["data"]["error"] == "HTTP 401", entry
+assert ds.player_flags(entry["data"]) == ["⚠ lookup failed — will retry"]
+# Immediate re-scan respects the backoff; aged error retries and heals.
+assert flaky_roster.set_roster({"Your team": ["Flaky#123"]}) == []
+flaky_roster._entries["flaky"]["data"]["_ts"] -= \
+    ds.LOOKUP_ERROR_RETRY_SECONDS + 1
+assert flaky_roster.set_roster({"Your team": ["Flaky#123"]}) == ["Flaky#123"]
+flaky_roster.wait_idle(timeout=10)
+entry = flaky_roster.snapshot()[0]
+assert entry["data"]["found"] is True and entry["data"]["rating"] == 4500, entry
+
 # --- RosterScout: new-name-only lookups + progressive stages ---
 class StubScout:
     def __init__(self):

@@ -34,7 +34,10 @@ HISTORY_PATH = os.path.join(APP_DIR, "history.json")
 HISTORY_MAX_PLAYERS = 2000     # prune least-recently-seen beyond this
 CLIENT_API_POLL_SECONDS = 5    # game-start check cadence (lobby shown only)
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) DS-Teammate-Scout/1.0"
-CACHE_TTL = 12 * 3600          # ds-rating lookups cached 12h
+CACHE_TTL = 12 * 3600          # positive ds-rating lookups cached 12h
+NEGATIVE_CACHE_TTL = 10 * 60   # "not on ds-rating" cached only 10 min: a
+                               # transient failure must not stick for 12h
+LOOKUP_ERROR_RETRY_SECONDS = 15  # roster retry delay after a lookup error
 DSR_MIN_INTERVAL = 0.2         # min seconds between ds-rating request starts
 ARCADE_CACHE_TTL = 24 * 3600   # sc2arcade DS games count cached 24h (slow-moving)
 ARCADE_MIN_INTERVAL = 0.5      # polite spacing: sc2arcade is a small site
@@ -117,6 +120,22 @@ def save_json(path, data):
             json.dump(data, f, indent=1)
     except Exception:
         pass
+
+
+def cache_entry_fresh(entry, now=None):
+    """Is a cached ds-rating lookup still usable?
+
+    Positive results live CACHE_TTL; negative ("not on ds-rating")
+    results only NEGATIVE_CACHE_TTL, so a wrong negative self-heals
+    in minutes. Error results are never fresh (and never stored):
+    a network/proxy failure is not evidence a player is unrated.
+    """
+    if not isinstance(entry, dict) or not entry or entry.get("error"):
+        return False
+    if now is None:
+        now = time.time()
+    ttl = CACHE_TTL if entry.get("found") else NEGATIVE_CACHE_TTL
+    return now - entry.get("_ts", 0) < ttl
 
 
 def strip_clan(name):
@@ -431,8 +450,13 @@ def dsr_search(query):
     """Search ds-rating via its own JSON endpoint. Returns list of dicts."""
     url = "https://ds-rating.com/dsr/search_players.php?s=" + urllib.parse.quote(query)
     data = json.loads(dsr_get(url))
+    # An error page / proxy JSON without a players list is a lookup
+    # ERROR, not "player not found" - raise so it is never cached
+    # as a negative result.
+    if not isinstance(data, dict) or not isinstance(data.get("players"), list):
+        raise ValueError("unexpected ds-rating search response")
     out = []
-    for p in data.get("players", []):
+    for p in data["players"]:
         out.append({
             "id": str(p.get("id")),
             "name": p.get("player_name") or "",
@@ -568,6 +592,18 @@ class Scout:
         self.banlist = BanList(banlist_path)
         self.history = PlayerHistory(history_path)
         self.cache = load_json(cache_path, {"players": {}, "picks": {}})
+        self.cache.setdefault("players", {})
+        self.cache.setdefault("picks", {})
+        # Self-heal caches written before negative results got a short
+        # TTL: drop error entries outright and negatives older than
+        # NEGATIVE_CACHE_TTL, so a poisoned "not on ds-rating" from an
+        # earlier outage does not survive an app update/restart.
+        now = time.time()
+        self.cache["players"] = {
+            k: v for k, v in self.cache["players"].items()
+            if isinstance(v, dict)
+            and ((v.get("found") and not v.get("error"))
+                 or cache_entry_fresh(v, now))}
         self.config = load_json(config_path, {})
         # config.json (gitignored, local only) takes precedence; the
         # placeholder default only applies on a fresh install.
@@ -601,7 +637,7 @@ class Scout:
         with self._lock:
             cached = self.cache["players"].get(key)
             pick_id = self.cache["picks"].get(key)
-        if cached and now - cached.get("_ts", 0) < CACHE_TTL:
+        if cache_entry_fresh(cached, now):
             return dict(cached, stage="full")
 
         query = name
@@ -660,7 +696,8 @@ class Scout:
         return merged
 
     def lookup(self, raw_name, enrich=True):
-        """Full lookup (fast + enrich). Cached 12h. Remembered picks win."""
+        """Full lookup (fast + enrich). Positives cached 12h, negatives
+        10 min, errors never cached. Remembered picks win."""
         result = self.lookup_fast(raw_name)
         return self.enrich(result) if enrich else result
 
@@ -1176,6 +1213,9 @@ def player_flags(p):
         flags.append(p["seen_flag"])
     if p.get("pending") or p.get("found") is None:
         return flags + ["looking up…"]
+    if p.get("error"):
+        # Lookup failed (network/proxy) - NOT evidence of no record.
+        return flags + ["⚠ lookup failed — will retry"]
     if not p.get("found"):
         return flags + ["not on ds-rating"]
     r = p.get("rating")
@@ -1633,8 +1673,20 @@ class RosterScout:
                     else:
                         entry["label"] = label
                         entry["raw"] = raw
-                        if handle and not entry.get("handle"):
+                        new_handle = bool(handle and not entry.get("handle"))
+                        if new_handle:
                             entry["handle"] = handle
+                        # A failed lookup retries on a later scan (with
+                        # backoff, so a dead proxy isn't hammered every
+                        # poll) instead of sticking for the whole lobby.
+                        data = entry.get("data") or {}
+                        if entry["stage"] == "full" and data.get("error") \
+                                and time.time() - data.get("_ts", 0) \
+                                >= LOOKUP_ERROR_RETRY_SECONDS:
+                            entry.update({"data": None, "stage": "pending",
+                                          "token": object()})
+                            submitted.append((key, raw, entry["token"]))
+                        elif new_handle:
                             # Handle arrived after the lookup finished
                             # (manual first, lobby second): fetch the
                             # games count on its own.
@@ -1677,8 +1729,10 @@ class RosterScout:
         try:
             fast = self.scout.lookup_fast(raw)
         except Exception as e:
+            # Display-only error state, never written to the lookup
+            # cache; _ts drives the roster's retry backoff.
             fast = {"query": raw, "name": strip_clan(raw), "found": False,
-                    "stage": "full", "error": str(e)}
+                    "stage": "full", "error": str(e), "_ts": time.time()}
         # A cached games count rides along with the fast pass, so a
         # repeat player shows it instantly; a fresh fetch waits for
         # the enrich pass and never delays the verdict.

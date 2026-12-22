@@ -14,7 +14,10 @@
  */
 
 // ---------------------------------------------------------------- constants
-const CACHE_TTL = 12 * 3600;        // ds-rating lookups cached 12h (seconds)
+const CACHE_TTL = 12 * 3600;        // positive lookups cached 12h (seconds)
+const NEGATIVE_CACHE_TTL = 10 * 60; // "not on ds-rating" only 10 min: a
+                                    // transient failure must not stick 12h
+const LOOKUP_ERROR_RETRY_SECONDS = 15; // roster retry delay after an error
 const ARCADE_CACHE_TTL = 24 * 3600; // sc2arcade DS games cached 24h
 const DSR_MIN_INTERVAL = 0.2;       // min seconds between ds-rating starts
 const ARCADE_MIN_INTERVAL = 0.5;    // polite spacing for sc2arcade profiles
@@ -61,6 +64,25 @@ function parseClan(name) {
 }
 function selfNameFromBattletag(battletag) {
   return stripClan(battletag || "") || SELF_DS_NAME;
+}
+function cacheEntryFresh(entry, nowSeconds) {
+  // Positive results live CACHE_TTL; negative ("not on ds-rating")
+  // results only NEGATIVE_CACHE_TTL, so a wrong negative self-heals
+  // in minutes. Error results are never fresh (and never stored):
+  // a network/proxy failure is not evidence a player is unrated.
+  if (!entry || typeof entry !== "object" || entry.error) return false;
+  const now = nowSeconds ?? Date.now() / 1000;
+  const ttl = entry.found ? CACHE_TTL : NEGATIVE_CACHE_TTL;
+  return now - (entry._ts || 0) < ttl;
+}
+function isSearchResponse(text) {
+  // True only for a real ds-rating search payload. A proxy error page
+  // or error JSON must fail validation so the proxy chain moves on
+  // (and the failure is an error, never a cached "not found").
+  try {
+    const data = JSON.parse(text);
+    return Boolean(data) && Array.isArray(data.players);
+  } catch { return false; }
 }
 function isMe(name, battletag) {
   // Exact tag match, or same name part with a different number: the feed's
@@ -332,8 +354,12 @@ function parseMostPlayedHtml(pageHtml) {
 
 // ---------------------------------------------------------------- ds-rating
 function normalizeSearchResults(data) {
+  // Missing players list = error response, not "player not found".
+  if (!data || !Array.isArray(data.players)) {
+    throw new Error("unexpected ds-rating search response");
+  }
   const out = [];
-  for (const p of (data && data.players) || []) {
+  for (const p of data.players) {
     out.push({
       id: String(p.id),
       name: p.player_name || "",
@@ -623,6 +649,10 @@ function playerFlags(p) {
   if (p.seen_flag) flags.push(p.seen_flag);
   if (p.pending || p.found === null || p.found === undefined) {
     return flags.concat(["looking up…"]);
+  }
+  if (p.error) {
+    // Lookup failed (network/proxy) — NOT evidence of no record.
+    return flags.concat(["⚠ lookup failed — will retry"]);
   }
   if (!p.found) return flags.concat(["not on ds-rating"]);
   const r = p.rating;
@@ -1015,7 +1045,11 @@ if (typeof document !== "undefined") {
     };
   }
   const configStore = jsonStorage("ds-scout:config", {});
-  const cacheStore = jsonStorage("ds-scout:cache",
+  // Cache key versioned: the old key could hold "not on ds-rating"
+  // negatives recorded while every proxy was failing, cached for
+  // 12h. Abandoning it makes existing browsers self-heal on load.
+  try { localStorage.removeItem("ds-scout:cache"); } catch { /* ignore */ }
+  const cacheStore = jsonStorage("ds-scout:cache2",
                                  { players: {}, picks: {}, arcade: {} });
   const config = configStore.load();
   config.battletag = config.battletag || "";
@@ -1033,13 +1067,13 @@ if (typeof document !== "undefined") {
   cache.arcade = cache.arcade || {};
   function saveCache() {
     try {
-      localStorage.setItem("ds-scout:cache", JSON.stringify(cache));
+      localStorage.setItem("ds-scout:cache2", JSON.stringify(cache));
     } catch {
       // Quota: drop all but the 200 most recent player lookups, retry once.
       const entries = Object.entries(cache.players)
         .sort((a, b) => (b[1]._ts || 0) - (a[1]._ts || 0)).slice(0, 200);
       cache.players = Object.fromEntries(entries);
-      try { localStorage.setItem("ds-scout:cache", JSON.stringify(cache)); }
+      try { localStorage.setItem("ds-scout:cache2", JSON.stringify(cache)); }
       catch { /* give up persisting */ }
     }
   }
@@ -1139,7 +1173,8 @@ if (typeof document !== "undefined") {
   async function dsrSearch(query) {
     const url = "https://ds-rating.com/dsr/search_players.php?s=" +
       encodeURIComponent(query);
-    return normalizeSearchResults(JSON.parse(await dsrGet(url, looksLikeJson)));
+    return normalizeSearchResults(
+      JSON.parse(await dsrGet(url, isSearchResponse)));
   }
   async function lookupFast(rawName) {
     const clan = parseClan(rawName);
@@ -1148,7 +1183,7 @@ if (typeof document !== "undefined") {
     const now = Date.now() / 1000;
     const cached = cache.players[key];
     const pickId = cache.picks[key];
-    if (cached && now - (cached._ts || 0) < CACHE_TTL) {
+    if (cacheEntryFresh(cached, now)) {
       return { ...cached, stage: "full" };
     }
     let query = name;
@@ -1254,8 +1289,20 @@ if (typeof document !== "undefined") {
           } else {
             entry.label = label;
             entry.raw = raw;
-            if (handle && !entry.handle) {
-              entry.handle = handle;
+            const newHandle = Boolean(handle && !entry.handle);
+            if (newHandle) entry.handle = handle;
+            // A failed lookup retries on a later scan (with backoff,
+            // so a dead proxy isn't hammered every poll) instead of
+            // sticking for the whole lobby.
+            const data = entry.data || {};
+            if (entry.stage === "full" && data.error &&
+                Date.now() / 1000 - (data._ts || 0) >=
+                  LOOKUP_ERROR_RETRY_SECONDS) {
+              entry.data = null;
+              entry.stage = "pending";
+              entry.token = {};
+              submitted.push([key, raw, entry.token]);
+            } else if (newHandle) {
               if (entry.stage === "full" && entry.data &&
                   !("arcade_ds_games" in entry.data)) {
                 arcadeOnly.push([key, entry.token, entry.data]);
@@ -1291,8 +1338,11 @@ if (typeof document !== "undefined") {
       try {
         fast = await lookupFast(raw);
       } catch (e) {
+        // Display-only error state, never written to the lookup
+        // cache; _ts drives the roster's retry backoff.
         fast = { query: raw, name: stripClan(raw), found: false,
-                 stage: "full", error: String(e && e.message || e) };
+                 stage: "full", error: String(e && e.message || e),
+                 _ts: Date.now() / 1000 };
       }
       const handle = this._handle(key, token);
       const cached = arcadeCached(handle);
@@ -2071,5 +2121,7 @@ if (typeof module !== "undefined" && module.exports) {
     playerFlags, verdict, rosterVerdict, estimateStrength, laneMatchups,
     laneText, laneSwapAdvice, lobbyMetrics, formatLobbyMetrics,
     AlertTracker, rosterDisplayRows, AUTO_PROXIES,
+    cacheEntryFresh, isSearchResponse,
+    CACHE_TTL, NEGATIVE_CACHE_TTL, LOOKUP_ERROR_RETRY_SECONDS,
   };
 }

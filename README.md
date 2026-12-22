@@ -64,7 +64,9 @@ to stay in a lobby or leave before the match starts.
    passes: ds-rating's search endpoint first (rating/winrate/games — enough
    for the verdict, row appears immediately), then profile + games page
    (Recent W%, main race, form) plus the sc2arcade DS games count,
-   updating the row in place. Local caching (12h; games count 24h);
+   updating the row in place. Local caching (12h; "not on ds-rating"
+   only 10 min and lookup errors never cached, so a transient outage
+   can't stick; games count 24h);
    request starts spaced 0.2s (ds-rating) / 0.5s (sc2arcade profiles).
 4. You get a color-coded table per team — rating, rank, overall winrate,
    **Recent W%** (win percentage computed from the player's actual game
