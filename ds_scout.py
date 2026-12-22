@@ -609,13 +609,22 @@ class Scout:
         # placeholder default only applies on a fresh install.
         self.config.setdefault("battletag", DEFAULT_BATTLETAG)
         self.config.setdefault("region_id", DEFAULT_REGION_ID)
-        # Auto-scanning on/off, persisted across restarts (default ON).
+        # Auto-scanning is opt-in: OFF until manually turned on (kind
+        # to the community APIs; Dec 22, 2026). One-time migration:
+        # configs written before this stored scanning=true as the old
+        # default even if the toggle was never touched, so force OFF
+        # once, then respect the persisted preference.
+        if not self.config.get("scanning_opt_in"):
+            self.config["scanning"] = False
+            self.config["scanning_opt_in"] = True
         self.config["scanning"] = scanning_from_config(self.config)
-        # Sound alerts + auto-clear on game start (both default ON).
+        # Sound alerts, auto-clear, auto-off on game start (default ON).
         self.config["sound_enabled"] = config_bool(
             self.config, "sound_enabled", True)
         self.config["auto_clear"] = config_bool(
             self.config, "auto_clear", True)
+        self.config["auto_off_on_game_start"] = config_bool(
+            self.config, "auto_off_on_game_start", True)
         self._lock = threading.Lock()
 
     def save(self):
@@ -1009,8 +1018,8 @@ def should_scan(watch_on, manual_requested):
 
 
 def scanning_from_config(config):
-    """Persisted auto-scanning state; default ON, tolerant of junk."""
-    value = (config or {}).get("scanning", True)
+    """Persisted auto-scanning state; default OFF (opt-in), junk-tolerant."""
+    value = (config or {}).get("scanning", False)
     if isinstance(value, str):
         return value.strip().lower() not in ("false", "off", "no", "0", "")
     return bool(value)
@@ -1021,7 +1030,7 @@ def scanning_button_state(on):
     color, unmistakable at a glance."""
     if on:
         return ("● Scanning: ON", "#1a7f37", "white")
-    return ("○ Scanning: OFF", "#6e7781", "white")
+    return ("○ Scanning: OFF — turn on to scout", "#1f6feb", "white")
 
 
 def scan_status_line(on, last_summary=None, feed_age=None):
@@ -1191,6 +1200,20 @@ def should_auto_clear(enabled, scanning_on, roster_source,
     client-API roster you explicitly pulled up is never wiped."""
     return bool(enabled and scanning_on and roster_displayed
                 and roster_source == "lobby"
+                and game_in_progress(players))
+
+
+def should_stop_on_game_start(enabled, scanning_on, screen_watch_on,
+                              roster_source, roster_displayed, players):
+    """Auto-off decision ("turn it off once a game starts — being
+    kind to those APIs"): stop feed scanning and/or screen watch
+    when the client API shows a loaded match and an automatically
+    maintained roster (lobby feed or screen watch) is displayed.
+    Manual/client rosters the user pulled up explicitly don't count,
+    and nothing stops if neither scanner is running."""
+    return bool(enabled and roster_displayed
+                and (scanning_on or screen_watch_on)
+                and roster_source in ("lobby", "watch")
                 and game_in_progress(players))
 
 
@@ -2119,12 +2142,128 @@ def extract_teams_from_ocr(text):
     return None
 
 
+def ocr_image(img):
+    """OCR one Pillow image. Sparse-text mode: lobby UI text is
+    scattered, not a document (matches the web version's PSM 11)."""
+    import pytesseract         # optional dep
+    return pytesseract.image_to_string(img, config="--psm 11")
+
+
+def grab_screen_image():
+    """Full-screen grab as a Pillow image (optional dep). Desktop
+    watch captures the whole screen — unlike the browser picker
+    there is no window choice; keep the SC2 lobby visible."""
+    from PIL import ImageGrab  # optional dep
+    return ImageGrab.grab()
+
+
 def ocr_screen():
     """Screenshot + OCR. Requires Pillow, pytesseract, Tesseract binary."""
-    from PIL import ImageGrab  # optional dep
-    import pytesseract         # optional dep
-    img = ImageGrab.grab()
-    return pytesseract.image_to_string(img)
+    return ocr_image(grab_screen_image())
+
+
+# ------------------------------------------------------ screen watch
+# Persistent desktop watch, mirroring the web version: grab the
+# screen on a cadence, OCR only when the picture actually changes,
+# apply the roster only when the extracted names/teams change.
+# Pure logic below is shared in spirit with docs/app.js
+# (frameSignature / watchRosterDecision) — keep thresholds in sync.
+WATCH_FRAME_INTERVAL_SECONDS = 2.5  # min gap between change checks
+WATCH_FORCE_OCR_SECONDS = 30        # re-OCR anyway this often
+WATCH_SIGNATURE_W = 160
+WATCH_SIGNATURE_H = 90
+WATCH_CHANGE_RATIO = 0.001          # >0.1% samples strongly changed
+
+
+def frame_signature(gray_pixels, width, height):
+    """Cheap frame fingerprint: grayscale pixels (0-255, row-major,
+    already downscaled to signature size) quantized to 0-31.
+    None on bad input."""
+    if not gray_pixels or not width or not height \
+            or len(gray_pixels) < width * height:
+        return None
+    return {"width": width, "height": height,
+            "samples": [min(31, int(v) // 8)
+                        for v in gray_pixels[:width * height]]}
+
+
+def image_signature(img):
+    """Signature of a Pillow image: downscale + grayscale + quantize."""
+    small = img.convert("L").resize(
+        (WATCH_SIGNATURE_W, WATCH_SIGNATURE_H))
+    return frame_signature(list(small.getdata()),
+                           WATCH_SIGNATURE_W, WATCH_SIGNATURE_H)
+
+
+def frame_change_ratio(a, b):
+    """Fraction of samples whose quantized luminance moved strongly
+    (>3 steps ≈ 24/255). Incompatible/missing signatures count as
+    fully changed, so the caller OCRs rather than trusting nothing."""
+    if not a or not b or a["width"] != b["width"] \
+            or a["height"] != b["height"] \
+            or len(a["samples"]) != len(b["samples"]):
+        return 1.0
+    changed = sum(1 for x, y in zip(a["samples"], b["samples"])
+                  if abs(x - y) > 3)
+    return changed / len(a["samples"]) if a["samples"] else 1.0
+
+
+def frame_changed(a, b, ratio=WATCH_CHANGE_RATIO):
+    """a = new signature, b = signature at last OCR. Conservative:
+    err toward OCRing (a name appearing is a small pixel change)."""
+    return frame_change_ratio(a, b) > ratio
+
+
+def orient_ocr_teams(teams, self_name):
+    """[blockA, blockB] -> [Your team, Opponents]: the block
+    containing your name is yours; otherwise first block assumed."""
+    self_key = (self_name or "").lower()
+
+    def in_block(block):
+        return any(strip_clan(n).lower() == self_key for n in block)
+
+    if self_key and in_block(teams[1]) and not in_block(teams[0]):
+        return [teams[1], teams[0]]
+    return teams
+
+
+def watch_roster_decision(prev_key, groups, self_name):
+    """What one watch-mode OCR result should do. Pure; mirrors
+    watchRosterDecision in docs/app.js.
+      apply / unchanged / no-lobby (never wipe) / unusable (don't guess)
+    Returns {action, key, teams, names}."""
+    clean = [g for g in (groups or []) if g]
+    names = [n for g in clean for n in g][:12]
+    self_key = (self_name or "").lower()
+    if len(clean) >= 2:
+        teams = orient_ocr_teams(
+            [clean[-2][:6], clean[-1][:6]], self_key)
+    elif len(clean) == 1:
+        group = clean[0]
+        has_self = self_key and any(
+            strip_clan(n).lower() == self_key for n in group)
+        if has_self and 2 <= len(group) <= 3:
+            # Only your block read: a DS team is at most 3.
+            teams = [group[:3], []]
+        elif len(names) < 2:
+            return {"action": "no-lobby", "key": None,
+                    "teams": None, "names": names}
+        else:
+            return {"action": "unusable", "key": None,
+                    "teams": None, "names": names}
+    else:
+        return {"action": "no-lobby", "key": None,
+                "teams": None, "names": names}
+    key = "|".join(",".join(strip_clan(n).lower() for n in block)
+                   for block in teams)
+    return {"action": "unchanged" if key == prev_key else "apply",
+            "key": key, "teams": teams, "names": names}
+
+
+def feed_should_yield_to_watch(watch_active, watch_has_roster):
+    """Precedence: a live watch roster is instant and supersedes
+    the laggy feed; watch seeing no lobby doesn't block the feed."""
+    return bool(watch_active and watch_has_roster)
 
 
 def roster_display_rows(entries):
@@ -2152,7 +2291,8 @@ def main():
     scout = Scout()
     root = tk.Tk()
     root.title("DS Teammate Scout")
-    root.geometry("920x560")
+    root.geometry("980x640")
+    root.minsize(860, 520)
     root.attributes("-topmost", True)
 
     scanning_on = scanning_from_config(scout.config)
@@ -2162,12 +2302,16 @@ def main():
     elif scanning_on:
         _status0 = "Watching for your lobby…"
     else:
-        _status0 = "Scanning OFF — 🔍 Scan lobby now for a one-shot scan."
+        _status0 = ("Scanning is OFF (opt-in, kind to the APIs) — click "
+                    "○ Scanning: OFF above to start scouting, or 🔍 Scan "
+                    "lobby now for a one-shot scan.")
     status = tk.StringVar(value=_status0)
     battletag_var = tk.StringVar(value=scout.config["battletag"])
-    watch_var = tk.BooleanVar(value=scanning_on)
+    scanning_var = tk.BooleanVar(value=scanning_on)
     sound_var = tk.BooleanVar(value=scout.config["sound_enabled"])
     autoclear_var = tk.BooleanVar(value=scout.config["auto_clear"])
+    autooff_var = tk.BooleanVar(
+        value=scout.config["auto_off_on_game_start"])
     top_var = tk.BooleanVar(value=True)
     scan_status = tk.StringVar(value=scan_status_line(scanning_on))
 
@@ -2203,7 +2347,30 @@ def main():
              fg="#225", font=("Segoe UI", 9, "bold")).pack(fill="x", padx=8)
     tk.Label(root, textvariable=status, anchor="w", fg="#225").pack(fill="x", padx=8)
 
-    verdict_var = tk.StringVar(value="")
+    # Screen watch/scan controls up top (mirrors the web version;
+    # they used to be buried under the manual-names box). Commands
+    # wired below once the roster machinery exists. Desktop watch
+    # captures the whole screen (no window picker), so keep the
+    # SC2 lobby visible; OCR runs locally, frames never uploaded.
+    screen_row = tk.Frame(root); screen_row.pack(fill="x", padx=8, pady=2)
+    tk.Label(screen_row, text="Your screen (instant — no feed lag):",
+             fg="#555", font=("Segoe UI", 9, "bold")).pack(side="left")
+    screen_watch_button = tk.Button(
+        screen_row, text="👁 Watch my screen",
+        font=("Segoe UI", 10, "bold"), bg="#6e7781", fg="white",
+        activebackground="#6e7781", activeforeground="white",
+        padx=10, pady=2)
+    screen_watch_button.pack(side="left", padx=4)
+    screen_scan_button = tk.Button(screen_row, text="📷 Scan my screen",
+                                   padx=10, pady=2)
+    screen_scan_button.pack(side="left", padx=4)
+    screen_status = tk.StringVar(value="")
+    tk.Label(root, textvariable=screen_status, anchor="w", fg="#1f6feb",
+             font=("Segoe UI", 9, "bold")).pack(fill="x", padx=8)
+
+    verdict_var = tk.StringVar(
+        value="No roster yet — turn Scanning on and join a public "
+              "Direct Strike lobby, or 👁 Watch my screen.")
     verdict_label = tk.Label(root, textvariable=verdict_var, anchor="w",
                              wraplength=740, font=("Segoe UI", 11, "bold"))
     verdict_label.pack(fill="x", padx=8, pady=4)
@@ -2260,9 +2427,10 @@ def main():
     # (frozenset of roster keys, status text) from the last manual scan,
     # so its feedback survives the render that follows it.
     last_scan_feedback = [None]
-    # Where the displayed roster came from: lobby|manual|client|none.
-    # Auto-clear only ever wipes a lobby roster; lanes only apply to
-    # lobby rosters (slot order known).
+    # Where the displayed roster came from:
+    # lobby|watch|manual|client|none. Auto-clear/auto-off only ever
+    # act on automatically maintained rosters (lobby/watch); lanes
+    # apply where slot order is known (lobby feed, watch OCR order).
     roster_source = ["none"]
     roster_displayed = [False]
     current_session = [None]   # history session id for displayed lobby
@@ -2372,7 +2540,7 @@ def main():
         if "Your team" in grouped and "Opponents" in grouped:
             metrics = lobby_metrics(
                 grouped["Your team"], grouped["Opponents"],
-                use_lanes=(roster_source[0] == "lobby"),
+                use_lanes=(roster_source[0] in ("lobby", "watch")),
                 self_name=self_name)
             score_var.set(format_lobby_metrics(metrics))
             score_label.configure(fg=metrics["color"])
@@ -2414,7 +2582,7 @@ def main():
 
     def refresh_scan_status():
         scan_status.set(scan_status_line(
-            watch_var.get(), last_scan_summary[0],
+            scanning_var.get(), last_scan_summary[0],
             format_feed_age(last_feed_observed_at[0])))
 
     def note_scan(summary):
@@ -2429,20 +2597,25 @@ def main():
 
     root.after(1000, feed_age_ticker)
 
-    def toggle_scanning():
-        on = not watch_var.get()
-        watch_var.set(on)
+    def set_scanning(on, status_text=None):
+        scanning_var.set(on)
         scout.config["scanning"] = on
         scout.save()   # persist across restarts
         label, bg, fg = scanning_button_state(on)
         toggle_button.configure(text=label, bg=bg, fg=fg,
                                 activebackground=bg, activeforeground=fg)
         refresh_scan_status()
-        status.set("Scanning ON — polling lobby feed every "
-                   f"{LOBBY_POLL_SECONDS}s." if on else
-                   "Scanning OFF — no auto-polling. "
-                   "🔍 Scan lobby now still works one-shot.")
+        if status_text:
+            status.set(status_text)
         wake_watch.set()   # ON resumes immediately; OFF stops the loop
+
+    def toggle_scanning():
+        on = not scanning_var.get()
+        set_scanning(on, "Scanning ON — polling lobby feed every "
+                     f"{LOBBY_POLL_SECONDS}s. It turns itself off "
+                     "when your game starts." if on else
+                     "Scanning OFF — no auto-polling. "
+                     "🔍 Scan lobby now still works one-shot.")
 
     toggle_button.configure(command=toggle_scanning)
 
@@ -2465,11 +2638,12 @@ def main():
         roster_source[0] = "none"
         roster_displayed[0] = False
         alert_tracker.reset()
-        verdict_var.set("")
+        verdict_var.set("No roster yet — turn Scanning on and join a "
+                        "public Direct Strike lobby, or 👁 Watch my screen.")
         score_var.set("")
         set_swap("")
         status.set("Game started — roster cleared." if auto
-                   else clear_status_text(watch_var.get()))
+                   else clear_status_text(scanning_var.get()))
 
     clear_button.configure(command=clear_roster)
 
@@ -2544,12 +2718,14 @@ def main():
                          + "\n".join(teams[1]))
         else:
             entry.insert("1.0", "\n".join(names))
+        screen_status.set(f"📷 OCR found {len(names)} candidate names — "
+                          "review in the manual box, then Look up.")
         status.set(f"OCR found {len(names)} candidate names — review, then Look up.")
 
+    screen_scan_button.configure(command=ocr_lookup)
     btns = tk.Frame(root); btns.pack(fill="x", padx=8, pady=4)
     tk.Button(btns, text="Look up manual names", command=manual_lookup).pack(side="left")
-    tk.Button(btns, text="Scan screen (OCR)", command=ocr_lookup).pack(side="left", padx=6)
-    tk.Button(btns, text="In-game players (client API)", command=client_api_lookup).pack(side="left")
+    tk.Button(btns, text="In-game players (client API)", command=client_api_lookup).pack(side="left", padx=6)
 
     # ---- ban list: mark/unmark from roster, manual add, management dialog
     def toggle_ban(raw, p):
@@ -2660,6 +2836,25 @@ def main():
         command=toggle_autoclear)
     autoclear_button.pack(side="left")
 
+    def toggle_autooff():
+        on = not autooff_var.get()
+        autooff_var.set(on)
+        scout.config["auto_off_on_game_start"] = on
+        scout.save()
+        autooff_button.configure(
+            text="⏹ Auto-off in game: ON" if on
+            else "⏹ Auto-off in game: OFF")
+        status.set("Auto-off ON — scanning/watch stop when your game "
+                   "starts (kind to the APIs)." if on else
+                   "Auto-off OFF — scanning keeps polling during games.")
+
+    autooff_button = tk.Button(
+        ban_btns,
+        text="⏹ Auto-off in game: ON" if autooff_var.get()
+        else "⏹ Auto-off in game: OFF",
+        command=toggle_autooff)
+    autooff_button.pack(side="left", padx=6)
+
     def on_right_click(event):
         iid = tree.identify_row(event.y)
         if not iid or iid not in row_players:
@@ -2743,6 +2938,14 @@ def main():
                       f"({result['player_count']} players)"
                       if result["found"] else
                       f"last scan {when} — no lobby")
+            if feed_should_yield_to_watch(
+                    screen_watch["on"], screen_watch["has_roster"]):
+                # Watch roster is instant; the laggy feed must not
+                # overwrite it. Feed age/status above still updated.
+                if result["found"]:
+                    last_lobby_teams[0] = result["named_teams"]
+                    was_in_lobby[0] = True
+                return True
             if result["found"]:
                 named = result["named_teams"]
                 last_lobby_teams[0] = named
@@ -2812,7 +3015,7 @@ def main():
         delay = LOBBY_POLL_SECONDS
         while True:
             manual = manual_requested.is_set()
-            if not should_scan(watch_var.get(), manual):
+            if not should_scan(scanning_var.get(), manual):
                 wake_watch.wait(0.5)
                 wake_watch.clear()
                 continue
@@ -2841,28 +3044,181 @@ def main():
             wake_watch.wait(delay)
             wake_watch.clear()
 
-    def autoclear_watch():
+    # ---- persistent screen watch (worker thread; GUI via after) ----
+    screen_watch = {"on": False, "stop": threading.Event(),
+                    "has_roster": False, "applied_key": None,
+                    "session": None, "last_action": None}
+
+    def apply_watch_decision(decision):
+        when = time.strftime("%H:%M:%S")
+        if decision["action"] == "apply":
+            if not screen_watch["has_roster"]:
+                screen_watch["session"] = f"watch:{int(time.time())}"
+                alert_tracker.reset()
+            screen_watch["has_roster"] = True
+            screen_watch["applied_key"] = decision["key"]
+            named = {"Your team": decision["teams"][0],
+                     "Opponents": decision["teams"][1]}
+            current_session[0] = screen_watch["session"]
+            scout.history.record_lobby(
+                named, screen_watch["session"],
+                scout.config["battletag"])
+            roster_source[0] = "watch"
+            last_roster_key[0] = None
+            last_scan_feedback[0] = None
+            if root.focus_get() is not entry:
+                entry.delete("1.0", "end")
+                entry.insert("1.0", "\n".join(decision["teams"][0]) +
+                             ("\n\n" + "\n".join(decision["teams"][1])
+                              if decision["teams"][1] else ""))
+            roster.set_roster(named)
+            screen_status.set(
+                f"👁 Watching — roster updated {when} "
+                f"({len(decision['names'])} players). Fix OCR "
+                "misreads in the manual box; watch keeps updating.")
+        elif decision["action"] == "no-lobby":
+            if screen_watch["has_roster"]:
+                screen_watch["has_roster"] = False
+                screen_watch["applied_key"] = None
+                screen_watch["session"] = None
+                screen_status.set(
+                    f"👁 Watching — no lobby roster on screen {when} "
+                    "(in game or menu?). Keeping the last roster; "
+                    "the feed can take over again.")
+            elif screen_watch["last_action"] != "no-lobby":
+                screen_status.set(
+                    "👁 Watching — no lobby roster seen yet. Keep "
+                    "the Direct Strike lobby visible on screen.")
+        elif decision["action"] == "unusable" \
+                and screen_watch["last_action"] != "unusable":
+            screen_status.set(
+                f"👁 Watching — read {len(decision['names'])} names "
+                "but couldn't place the teams safely; nothing "
+                "applied. Keep the whole lobby roster visible.")
+        screen_watch["last_action"] = decision["action"]
+
+    def stop_screen_watch(reason="manual", message=None):
+        if not screen_watch["on"]:
+            return
+        screen_watch["stop"].set()
+        screen_watch["on"] = False
+        screen_watch["has_roster"] = False
+        screen_watch["applied_key"] = None
+        screen_watch_button.configure(
+            text="👁 Watch my screen", bg="#6e7781",
+            activebackground="#6e7781")
+        screen_scan_button.configure(state="normal")
+        screen_status.set(message or "👁 Watch stopped.")
+
+    def screen_watch_loop():
+        stop = screen_watch["stop"]
+        last_signature = None
+        last_ocr_at = 0.0
+        errors = 0
+        while not stop.is_set():
+            try:
+                img = grab_screen_image()
+                signature = image_signature(img)
+                now = time.time()
+                forced = now - last_ocr_at >= WATCH_FORCE_OCR_SECONDS
+                if forced or frame_changed(signature, last_signature):
+                    text = ocr_image(img)
+                    last_signature = signature
+                    last_ocr_at = time.time()
+                    errors = 0
+                    decision = watch_roster_decision(
+                        screen_watch["applied_key"],
+                        _extract_ocr_teams(text),
+                        strip_clan(battletag_var.get()))
+                    if not stop.is_set():
+                        root.after(0, apply_watch_decision, decision)
+            except Exception as e:
+                errors += 1
+                if errors >= 3:
+                    root.after(0, lambda e=e: stop_screen_watch(
+                        "error",
+                        f"👁 Watch stopped — screen OCR failed 3 "
+                        f"times ({e}). Install Pillow + pytesseract "
+                        "+ Tesseract (see README); manual names and "
+                        "the lobby feed still work."))
+                    return
+            stop.wait(WATCH_FRAME_INTERVAL_SECONDS)
+
+    def toggle_screen_watch():
+        if screen_watch["on"]:
+            stop_screen_watch("manual")
+            return
+        try:
+            import PIL.ImageGrab  # noqa: F401  (optional dep check)
+            import pytesseract    # noqa: F401
+        except Exception as e:
+            messagebox.showinfo(
+                "Screen watch",
+                "Screen watch needs Pillow + pytesseract + the "
+                f"Tesseract binary (see README).\n\n{e}")
+            return
+        screen_watch["stop"] = threading.Event()
+        screen_watch["on"] = True
+        screen_watch["has_roster"] = False
+        screen_watch["applied_key"] = None
+        screen_watch["last_action"] = None
+        screen_watch_button.configure(
+            text="⏹ Stop watching my screen", bg="#1a7f37",
+            activebackground="#1a7f37")
+        screen_scan_button.configure(state="disabled")
+        screen_status.set(
+            "👁 Watching your screen — keep the StarCraft II lobby "
+            "visible; roster updates as players join/leave. OCR "
+            "runs locally; frames are never uploaded.")
+        threading.Thread(target=screen_watch_loop, daemon=True).start()
+
+    screen_watch_button.configure(command=toggle_screen_watch)
+
+    def auto_off_on_game_start():
+        was_watching = screen_watch["on"]
+        if was_watching:
+            stop_screen_watch(
+                "game-start",
+                "👁 Game started — screen watch stopped. Click "
+                "👁 Watch my screen next lobby to re-arm.")
+        if autoclear_var.get():
+            clear_roster(auto=True)
+        set_scanning(
+            False,
+            "🎮 Game started — scanning"
+            + (" and screen watch" if was_watching else "")
+            + " turned OFF to be kind to the APIs. Turn ● Scanning "
+              "back on next lobby.")
+        was_in_lobby[0] = False
+
+    def game_start_watch():
         # Game-start detector: poll the client API at low frequency,
-        # only while scanning is ON and a lobby roster is displayed.
-        # SC2 not running / not in game = connection error or empty
-        # players, ignored silently.
+        # only while an automatically maintained roster is displayed
+        # and a scanner is running. SC2 not running / not in game =
+        # connection error or empty players, ignored silently.
         while True:
             time.sleep(CLIENT_API_POLL_SECONDS)
-            if not (autoclear_var.get() and watch_var.get()
-                    and roster_source[0] == "lobby"
-                    and roster_displayed[0]):
+            if not (roster_displayed[0]
+                    and roster_source[0] in ("lobby", "watch")
+                    and (scanning_var.get() or screen_watch["on"])
+                    and (autoclear_var.get() or autooff_var.get())):
                 continue
             try:
                 players = fetch_client_game_players(timeout=1)
             except Exception:
                 continue
-            if should_auto_clear(autoclear_var.get(), watch_var.get(),
-                                 roster_source[0], roster_displayed[0],
-                                 players):
+            if should_stop_on_game_start(
+                    autooff_var.get(), scanning_var.get(),
+                    screen_watch["on"], roster_source[0],
+                    roster_displayed[0], players):
+                root.after(0, auto_off_on_game_start)
+            elif should_auto_clear(
+                    autoclear_var.get(), scanning_var.get(),
+                    roster_source[0], roster_displayed[0], players):
                 was_in_lobby[0] = False
                 root.after(0, lambda: clear_roster(auto=True))
 
-    threading.Thread(target=autoclear_watch, daemon=True).start()
+    threading.Thread(target=game_start_watch, daemon=True).start()
     threading.Thread(target=watch, daemon=True).start()
     root.mainloop()
 

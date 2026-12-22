@@ -695,9 +695,9 @@ assert ds.player_color(rated(6109)) == "green"
 
 # --- scanning toggle: indicator states, persistence, status line ---
 assert ds.scanning_button_state(True)[0] == "● Scanning: ON"
-assert ds.scanning_button_state(False)[0] == "○ Scanning: OFF"
+assert ds.scanning_button_state(False)[0].startswith("○ Scanning: OFF")
 assert ds.scanning_button_state(True)[1] != ds.scanning_button_state(False)[1]
-assert ds.scanning_from_config({}) is True            # default ON
+assert ds.scanning_from_config({}) is False           # opt-in default OFF
 assert ds.scanning_from_config({"scanning": False}) is False
 assert ds.scanning_from_config({"scanning": "off"}) is False
 assert ds.scanning_from_config({"scanning": "on"}) is True
@@ -711,15 +711,29 @@ cfg_dir = tempfile.mkdtemp()
 cfg_path = os.path.join(cfg_dir, "config.json")
 s1 = ds.Scout(cache_path=os.path.join(cfg_dir, "cache.json"),
               config_path=cfg_path)
-assert s1.config["scanning"] is True
-s1.config["scanning"] = False
+assert s1.config["scanning"] is False   # fresh install: opt-in OFF
+s1.config["scanning"] = True            # user turns it on
 s1.save()
 s2 = ds.Scout(cache_path=os.path.join(cfg_dir, "cache.json"),
               config_path=cfg_path)
-assert s2.config["scanning"] is False
+assert s2.config["scanning"] is True    # persisted preference respected
+# one-time migration: pre-opt-in config (scanning=true, no marker)
+# is forced OFF once, then the user's choice sticks
+mig_path = os.path.join(cfg_dir, "mig-config.json")
+with open(mig_path, "w") as f:
+    f.write('{"battletag": "YourName#1234", "scanning": true}')
+sm = ds.Scout(cache_path=os.path.join(cfg_dir, "cache.json"),
+              config_path=mig_path)
+assert sm.config["scanning"] is False
+sm.config["scanning"] = True
+sm.save()
+sm2 = ds.Scout(cache_path=os.path.join(cfg_dir, "cache.json"),
+               config_path=mig_path)
+assert sm2.config["scanning"] is True
 # OFF = no auto scan, manual one-shot still allowed
-assert not ds.should_scan(s2.config["scanning"], False)
-assert ds.should_scan(s2.config["scanning"], True)
+assert not ds.should_scan(False, False)
+assert ds.should_scan(False, True)
+assert ds.should_scan(True, False)
 
 # --- clear: empties roster display, status honest about repopulation ---
 assert ds.clear_status_text(True) == \
@@ -1014,6 +1028,7 @@ s3 = ds.Scout(cache_path=os.path.join(cfg_dir, "cache.json"),
               config_path=cfg_path)
 assert s3.config["sound_enabled"] is True
 assert s3.config["auto_clear"] is True
+assert s3.config["auto_off_on_game_start"] is True  # default ON
 s3.config["sound_enabled"] = False
 s3.config["auto_clear"] = False
 s3.save()
@@ -1021,6 +1036,48 @@ s4 = ds.Scout(cache_path=os.path.join(cfg_dir, "cache.json"),
               config_path=cfg_path)
 assert s4.config["sound_enabled"] is False
 assert s4.config["auto_clear"] is False
+
+# --- auto-off on game start: stop scanners, kind to APIs ---
+assert ds.should_stop_on_game_start(True, True, False, "lobby", True, in_game_players)
+assert ds.should_stop_on_game_start(True, False, True, "watch", True, in_game_players)
+assert not ds.should_stop_on_game_start(False, True, True, "lobby", True, in_game_players)
+assert not ds.should_stop_on_game_start(True, False, False, "lobby", True, in_game_players)
+assert not ds.should_stop_on_game_start(True, True, True, "manual", True, in_game_players)
+assert not ds.should_stop_on_game_start(True, True, True, "client", True, in_game_players)
+assert not ds.should_stop_on_game_start(True, True, True, "watch", False, in_game_players)
+assert not ds.should_stop_on_game_start(True, True, True, "watch", True, [])
+
+# --- screen watch pure logic (mirrors web watchRosterDecision) ---
+sig_a = ds.frame_signature([0] * (160 * 90), 160, 90)
+sig_b = ds.frame_signature([0] * (160 * 90), 160, 90)
+assert sig_a and not ds.frame_changed(sig_a, sig_b)
+changed_px = [0] * (160 * 90)
+for i in range(100):
+    changed_px[i] = 255
+assert ds.frame_changed(ds.frame_signature(changed_px, 160, 90), sig_a)
+assert ds.frame_signature([], 160, 90) is None
+assert ds.frame_change_ratio(None, sig_a) == 1.0
+assert ds.feed_should_yield_to_watch(True, True)
+assert not ds.feed_should_yield_to_watch(True, False)
+assert not ds.feed_should_yield_to_watch(False, True)
+d1 = ds.watch_roster_decision(None, [["You", "Alpha"], ["Bravo", "Charlie"]], "you")
+assert d1["action"] == "apply" and d1["teams"][0] == ["You", "Alpha"]
+d2 = ds.watch_roster_decision(d1["key"], [["You", "Alpha"], ["Bravo", "Charlie"]], "you")
+assert d2["action"] == "unchanged"
+# orientation: self in second block -> swapped to Your team
+d3 = ds.watch_roster_decision(None, [["Bravo"], ["You", "Alpha"]], "you")
+assert d3["teams"] == [["You", "Alpha"], ["Bravo"]]
+# single block with self (2-3 names) = your team only
+d4 = ds.watch_roster_decision(None, [["You", "Alpha"]], "you")
+assert d4["action"] == "apply" and d4["teams"] == [["You", "Alpha"], []]
+# >3 in one block = missed split, never guess
+assert ds.watch_roster_decision(None, [["You", "A", "B", "C"]], "you")["action"] == "unusable"
+assert ds.watch_roster_decision(None, [], "you")["action"] == "no-lobby"
+assert ds.watch_roster_decision(None, [["You"]], "you")["action"] == "no-lobby"
+# OCR groups feed the decision end-to-end (synthetic text)
+groups = ds._extract_ocr_teams(lobby_ocr)
+d5 = ds.watch_roster_decision(None, groups, "alpha")
+assert d5["action"] == "apply" and len(d5["names"]) >= 4, d5
 
 print("offline tests: ALL PASS")
 print("sample verdict:", v)
