@@ -10,7 +10,7 @@
      version query users can get new HTML with stale JS/CSS for up to
      10 minutes (a button with no handler, etc.). Bump ?v= on BOTH
      asset references below on EVERY docs/ change. -->
-<link rel="stylesheet" href="style.css?v=20261222a">
+<link rel="stylesheet" href="style.css?v=20261222b">
 </head>
 <body>
 <header>
@@ -68,6 +68,22 @@
     feed tag</button> to confirm the exact name/number the feed sees.
   </div>
 
+  <section class="screen-controls" aria-label="Screen watch and scan">
+    <button id="screen-watch" type="button" class="toggle off">👁 Watch my screen</button>
+    <button id="screen-scan" type="button">📷 Scan my screen</button>
+    <p id="screen-scan-status" class="screen-scan-status" role="status"></p>
+    <p class="hint" id="screen-scan-hint">Feed lagging, hosting, or in a
+    private lobby? <strong>👁 Watch my screen</strong> is the persistent
+    version: pick your StarCraft II window once (Chrome won't let this
+    page preselect it — that choice is yours, by design) and the roster
+    updates itself as players join/leave, even while you alt-tab to the
+    game. <strong>📷 Scan my screen</strong> reads one frame instead, or
+    paste/drop a lobby screenshot onto this page. OCR (Tesseract.js,
+    loaded from CDN on first use) runs locally in your browser; frames
+    are never uploaded. Watch uses some CPU while it's on; stop it here
+    or via Chrome's sharing bar.</p>
+  </section>
+
   <p id="verdict" class="verdict"></p>
   <p id="score" class="score"></p>
   <p id="lanes" class="lanes"></p>
@@ -111,14 +127,8 @@
     <textarea id="manual-names" rows="4" spellcheck="false"
       placeholder="TeammateOne&#10;TeammateTwo&#10;&#10;OpponentOne&#10;OpponentTwo"></textarea>
     <button id="manual-lookup" type="button">Look up manual names</button>
-    <button id="screen-scan" type="button">📷 Scan my screen</button>
-    <p id="screen-scan-status" class="screen-scan-status" role="status"></p>
-    <p class="hint" id="screen-scan-hint">Feed lagging, hosting, or in a
-    private lobby? <strong>Scan my screen</strong> grabs one frame of the
-    StarCraft II window you pick and reads the roster names instantly —
-    or paste/drop a lobby screenshot onto this page. OCR (Tesseract.js,
-    loaded from CDN on first use) runs locally in your browser; the
-    screenshot never leaves it, and sharing stops after the one frame.</p>
+    <p class="hint">Names read by 👁 Watch / 📷 Scan (top of page) land
+    here, so OCR misreads can be fixed and re-looked-up.</p>
   </section>
 
   <details class="settings" id="settings">
@@ -179,6 +189,6 @@
   Stats can be incomplete or stale; use your own judgment in lobbies.</p>
 </footer>
 
-<script src="app.js?v=20261222a"></script>
+<script src="app.js?v=20261222b"></script>
 </body>
 </html>

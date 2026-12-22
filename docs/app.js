@@ -743,6 +743,123 @@ function screenCaptureErrorText(e) {
     "Paste/drop a lobby screenshot instead, or use manual names.";
 }
 
+// ---------------------------------------------------------- screen watch
+/* Persistent watch mode: pick the StarCraft II window once, keep the
+ * stream alive, and re-OCR only when the picture actually changes.
+ * Browsers deliberately cannot preselect a window in the share picker
+ * (that choice is the user's, by platform design) — the constraints
+ * below only steer the picker's defaults: window surfaces preferred,
+ * this tab excluded (no feedback loop), no "share this tab instead"
+ * prompt, no system audio. */
+const WATCH_FRAME_INTERVAL_MS = 2500; // min gap between change checks
+const WATCH_FORCE_OCR_MS = 30000;     // re-OCR anyway this often, in
+                                      // case change detection missed
+const WATCH_SIGNATURE_W = 160;        // downscaled signature size
+const WATCH_SIGNATURE_H = 90;
+const WATCH_CHANGE_RATIO = 0.001;     // >0.1% of samples strongly
+                                      // changed = worth an OCR
+function displayMediaConstraints() {
+  return {
+    video: { displaySurface: "window", frameRate: { ideal: 5, max: 10 } },
+    audio: false,
+    selfBrowserSurface: "exclude",
+    surfaceSwitching: "exclude",
+    systemAudio: "exclude",
+    monitorTypeSurfaces: "include",
+  };
+}
+function frameSignature(rgba, width, height) {
+  // Cheap fingerprint of a frame: per-pixel luminance quantized to
+  // 0-31. Input is an RGBA array (canvas ImageData.data) already
+  // downscaled to signature size by the caller. Null on bad input.
+  if (!rgba || !width || !height || rgba.length < width * height * 4) {
+    return null;
+  }
+  const samples = new Array(width * height);
+  for (let i = 0; i < width * height; i++) {
+    const o = i * 4;
+    const lum = (rgba[o] * 299 + rgba[o + 1] * 587 +
+                 rgba[o + 2] * 114) / 1000;
+    samples[i] = Math.min(31, Math.floor(lum / 8));
+  }
+  return { width, height, samples };
+}
+function frameChangeRatio(a, b) {
+  // Fraction of samples whose quantized luminance moved strongly
+  // (>3 steps ≈ 24/255). Incompatible/missing signatures count as
+  // fully changed, so the caller OCRs rather than trusting nothing.
+  if (!a || !b || a.width !== b.width || a.height !== b.height ||
+      a.samples.length !== b.samples.length) return 1;
+  let changed = 0;
+  for (let i = 0; i < a.samples.length; i++) {
+    if (Math.abs(a.samples[i] - b.samples[i]) > 3) changed++;
+  }
+  return a.samples.length ? changed / a.samples.length : 1;
+}
+function frameChanged(a, b, ratio = WATCH_CHANGE_RATIO) {
+  // a = new signature, b = signature at last OCR. Conservative:
+  // err toward OCRing (a name appearing is a small pixel change).
+  return frameChangeRatio(a, b) > ratio;
+}
+function orientOcrTeams(teams, selfName) {
+  // [blockA, blockB] -> [Your team, Opponents]: the block containing
+  // your name is yours. If your name wasn't read, first block is
+  // assumed yours (fixable in the manual box).
+  const self = String(selfName || "").toLowerCase();
+  const inBlock = (block) => block.some(
+    (n) => stripClan(n).toLowerCase() === self);
+  return self && inBlock(teams[1]) && !inBlock(teams[0])
+    ? [teams[1], teams[0]] : teams;
+}
+function watchRosterDecision(prevKey, groups, selfName) {
+  // What one watch-mode OCR result should do. Pure: prevKey is the
+  // key of the last applied roster (null if none), groups is
+  // extractOcrGroups output, selfName the user's bare name.
+  //  - "apply":     roster changed; teams is [Your team, Opponents]
+  //  - "unchanged": same roster as last applied; do nothing
+  //  - "no-lobby":  no roster on screen (menu / in game / alone);
+  //                 never wipe the displayed roster for this
+  //  - "unusable":  names read but teams can't be placed safely
+  const clean = (groups || []).filter((g) => g && g.length);
+  const names = clean.flat().slice(0, 12);
+  const self = String(selfName || "").toLowerCase();
+  let teams = null;
+  if (clean.length >= 2) {
+    teams = orientOcrTeams(
+      [clean[clean.length - 2].slice(0, 6),
+       clean[clean.length - 1].slice(0, 6)], self);
+  } else if (clean.length === 1) {
+    const group = clean[0];
+    const hasSelf = self && group.some(
+      (n) => stripClan(n).toLowerCase() === self);
+    if (hasSelf && group.length >= 2 && group.length <= 3) {
+      // Only your block read (opponents not joined yet, or their
+      // header/slots missed): a Direct Strike team is at most 3, so
+      // 2-3 names including you is your team. More than 3 in one
+      // block means the team split was missed — don't guess.
+      teams = [group.slice(0, 3), []];
+    } else if (names.length < 2) {
+      return { action: "no-lobby", key: null, teams: null, names };
+    } else {
+      return { action: "unusable", key: null, teams: null, names };
+    }
+  } else {
+    return { action: "no-lobby", key: null, teams: null, names };
+  }
+  const key = teams.map((block) => block.map(
+    (n) => stripClan(n).toLowerCase()).join(",")).join("|");
+  return {
+    action: key === prevKey ? "unchanged" : "apply",
+    key, teams, names,
+  };
+}
+function feedShouldYieldToWatch(watchActive, watchHasRoster) {
+  // Precedence: a live watch roster is instant and supersedes the
+  // laggy feed. Watch active but seeing no lobby (menu/in game)
+  // does not block the feed, and never wipes a displayed roster.
+  return Boolean(watchActive && watchHasRoster);
+}
+
 // ---------------------------------------------------------------- OCR names
 /* Candidate player names from raw OCR text (lobby screenshot).
  * Port of extract_names_from_ocr / extract_teams_from_ocr in
@@ -1282,6 +1399,9 @@ if (typeof document !== "undefined") {
   config.region_id = config.region_id ?? DEFAULT_REGION_ID;
   config.scanning = configBool(config, "scanning", true);
   config.sound_enabled = configBool(config, "sound_enabled", true);
+  // Remembered screen-watch preference: the share picker itself can
+  // never be pre-armed (platform rule), but one click re-arms.
+  config.watch_preferred = configBool(config, "watch_preferred", false);
   config.proxy = config.proxy || ""; // "" = auto-detect
   const saveConfig = () => configStore.save(config);
 
@@ -1670,7 +1790,8 @@ if (typeof document !== "undefined") {
     banSelected: $("ban-selected"), banOpen: $("ban-list-open"),
     sound: $("sound-toggle"), manual: $("manual-names"),
     manualLookup: $("manual-lookup"), region: $("region"),
-    screenScan: $("screen-scan"), screenScanHint: $("screen-scan-hint"),
+    screenScan: $("screen-scan"), screenWatch: $("screen-watch"),
+    screenScanHint: $("screen-scan-hint"),
     screenScanStatus: $("screen-scan-status"),
     proxy: $("proxy"), proxySave: $("proxy-save"),
     proxyReset: $("proxy-reset"), banDialog: $("ban-dialog"),
@@ -1684,7 +1805,7 @@ if (typeof document !== "undefined") {
     tagHint: $("tag-hint"), tagHintFind: $("tag-hint-find"),
   };
   let scanningOn = config.scanning;
-  let rosterSource = "none"; // lobby | manual | none
+  let rosterSource = "none"; // lobby | manual | watch | none
   let lastRosterKey = null;
   let wasInLobby = false;
   let currentSession = null;
@@ -1807,8 +1928,12 @@ if (typeof document !== "undefined") {
     els.verdict.classList.toggle("alert", bannedAlert);
 
     if ("Your team" in grouped && "Opponents" in grouped) {
+      // Lanes need slot order: feed rosters have it, and watch OCR
+      // reads each team top-to-bottom in slot order. Manual names
+      // may be typed in any order, so no lanes there.
       const metrics = lobbyMetrics(grouped["Your team"], grouped["Opponents"],
-                                   rosterSource === "lobby", selfName);
+                                   rosterSource === "lobby" ||
+                                   rosterSource === "watch", selfName);
       els.score.textContent = formatLobbyMetrics(metrics);
       els.score.style.color = metrics.color;
       els.lanes.innerHTML = metrics.lanes.length
@@ -1868,6 +1993,15 @@ if (typeof document !== "undefined") {
       noteScan(result.found
         ? `last scan ${when} — lobby found (${result.player_count} players)`
         : `last scan ${when} — no lobby`);
+      if (feedShouldYieldToWatch(Boolean(watchState),
+                                 Boolean(watchState &&
+                                         watchState.hasRoster))) {
+        // Watch mode is showing an instant roster from the user's own
+        // screen; the laggy feed must not overwrite it (or reset
+        // alerts/history under it). Feed age/finder still update.
+        wasInLobby = true;
+        return true;
+      }
       if (result.found) {
         noLobbyStreak = 0;
         els.tagHint.hidden = true;
@@ -2050,6 +2184,27 @@ if (typeof document !== "undefined") {
   let tesseractWorkerPromise = null;
   let screenScanBusy = false;
   let screenScanGeneration = 0; // invalidates a timed-out picker
+  let watchState = null;        // persistent watch state, when active
+  let watchGeneration = 0;      // invalidates a timed-out watch picker
+
+  async function requestDisplayStream() {
+    // Steer the picker toward window surfaces (displayMediaConstraints);
+    // a browser that chokes on the hint options gets plain constraints.
+    // The window choice itself is always the user's — no API can
+    // preselect the StarCraft II client.
+    try {
+      return await navigator.mediaDevices.getDisplayMedia(
+        displayMediaConstraints());
+    } catch (e) {
+      if (e && e.name === "TypeError") {
+        console.warn("[screen-scan] hinted constraints rejected, " +
+                     "retrying plain", e);
+        return navigator.mediaDevices.getDisplayMedia(
+          { video: { frameRate: 5 }, audio: false });
+      }
+      throw e;
+    }
+  }
 
   function loadTesseract() {
     if (window.Tesseract) return Promise.resolve(window.Tesseract);
@@ -2064,12 +2219,14 @@ if (typeof document !== "undefined") {
       document.head.append(script);
     });
   }
-  async function ocrCanvas(canvas) {
+  async function ocrCanvas(canvas, quiet = false) {
     console.debug("[screen-scan] OCR start",
                   `${canvas.width}x${canvas.height}`);
     const Tesseract = await loadTesseract();
     const logger = (m) => {
-      if (m && m.status === "recognizing text" &&
+      // Watch mode OCRs repeatedly in the background; progress spam
+      // there would churn the status line for no benefit.
+      if (!quiet && m && m.status === "recognizing text" &&
           typeof m.progress === "number") {
         setScreenScanStatus(
           `📷 Reading names… ${Math.round(m.progress * 100)}%`);
@@ -2100,14 +2257,8 @@ if (typeof document !== "undefined") {
     }
     const teams = extractTeamsFromOcr(text);
     if (teams) {
-      // Orient: the block containing your name is Your team. If your
-      // name wasn't read, first block is assumed yours (fixable in
-      // the manual box).
-      const selfName = stripClan(els.tag.value).toLowerCase();
-      const inBlock = (block) => block.some(
-        (n) => stripClan(n).toLowerCase() === selfName);
-      const ordered = selfName && inBlock(teams[1]) && !inBlock(teams[0])
-        ? [teams[1], teams[0]] : teams;
+      const ordered = orientOcrTeams(
+        teams, stripClan(els.tag.value).toLowerCase());
       els.manual.value = ordered[0].join("\n") + "\n\n" +
         ordered[1].join("\n");
       lookupManualNames();
@@ -2134,6 +2285,12 @@ if (typeof document !== "undefined") {
   }
   async function ocrImageBlob(blob) {
     console.debug("[screen-scan] image paste/drop received");
+    if (watchState) {
+      setScreenScanStatus("👁 Watch mode is on and updates the " +
+                          "roster automatically — stop watching " +
+                          "first to use paste/drop.");
+      return;
+    }
     if (screenScanBusy) {
       setScreenScanStatus("📷 A screen scan is already running — " +
                           "wait for it to finish, then try again.");
@@ -2166,6 +2323,12 @@ if (typeof document !== "undefined") {
   async function scanScreen() {
     console.debug("[screen-scan] button clicked, busy =",
                   screenScanBusy);
+    if (watchState) {
+      setScreenScanStatus("👁 Watch mode is on and updates the " +
+                          "roster automatically — stop watching " +
+                          "first to use the one-shot scan.");
+      return;
+    }
     if (screenScanBusy) {
       setScreenScanStatus("📷 A screen scan is already running — " +
                           "wait for it to finish, then try again.");
@@ -2204,9 +2367,7 @@ if (typeof document !== "undefined") {
         "screenshot onto this page instead.");
     }, SCREEN_PICKER_TIMEOUT_MS);
     try {
-      stream = await navigator.mediaDevices.getDisplayMedia({
-        video: { frameRate: 5 }, audio: false,
-      });
+      stream = await requestDisplayStream();
     } catch (e) {
       pickerSettled = true;
       clearTimeout(pickerTimer);
@@ -2272,13 +2433,317 @@ if (typeof document !== "undefined") {
       screenScanReset(generation);
     }
   }
+  // ---------------------------------------------------------- screen watch
+  /* Persistent watch: pick the StarCraft II window once, keep the
+   * stream alive, re-OCR only when the picture changes, and apply
+   * the roster when the extracted names/teams change. Frame-driven
+   * via requestVideoFrameCallback so it keeps working while this
+   * tab is backgrounded and SC2 is foreground — setInterval
+   * throttles to 1/min in long-hidden tabs, frame callbacks and
+   * the OCR worker do not. Timer fallback where rVFC is missing
+   * (with that throttling limit). Frames are processed locally
+   * and never uploaded; sharing stops on toggle-off, on Chrome's
+   * own stop-sharing UI, or when the tab closes. */
+  function applyWatchUi() {
+    if (!els.screenWatch) return;
+    const captureAvailable = Boolean(navigator.mediaDevices &&
+      navigator.mediaDevices.getDisplayMedia);
+    els.screenWatch.disabled = !captureAvailable;
+    els.screenScan.disabled = !captureAvailable || Boolean(watchState);
+    if (watchState) {
+      els.screenWatch.textContent = "⏹ Stop watching my screen";
+      els.screenWatch.className = "toggle on";
+    } else if (config.watch_preferred) {
+      els.screenWatch.textContent = "👁 Watch my screen (click to re-arm)";
+      els.screenWatch.className = "toggle off";
+    } else {
+      els.screenWatch.textContent = "👁 Watch my screen";
+      els.screenWatch.className = "toggle off";
+    }
+  }
+  function grabSignature(video) {
+    const canvas = document.createElement("canvas");
+    canvas.width = WATCH_SIGNATURE_W;
+    canvas.height = WATCH_SIGNATURE_H;
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+    return frameSignature(data, canvas.width, canvas.height);
+  }
+  function grabFrameCanvas(video) {
+    const scale = Math.min(1, 1920 / (video.videoWidth || 1920));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+    canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+    canvas.getContext("2d").drawImage(
+      video, 0, 0, canvas.width, canvas.height);
+    return canvas;
+  }
+  function applyWatchOcrText(w, text) {
+    const groups = extractOcrGroups(text);
+    const selfName = stripClan(els.tag.value).toLowerCase();
+    const decision = watchRosterDecision(w.appliedKey, groups, selfName);
+    const when = new Date().toLocaleTimeString("en-GB");
+    if (decision.action === "apply") {
+      if (!w.hasRoster) {
+        // New lobby session: alerts re-arm, history counts each
+        // player once for this lobby however often it changes.
+        w.sessionId = `watch:${Math.floor(Date.now() / 1000)}`;
+        alertTracker.reset();
+      }
+      w.hasRoster = true;
+      w.appliedKey = decision.key;
+      const named = { "Your team": decision.teams[0],
+                      "Opponents": decision.teams[1] };
+      currentSession = w.sessionId;
+      history.recordLobby(named, w.sessionId, config.battletag);
+      rosterSource = "watch";
+      lastRosterKey = null;
+      lastScanFeedback = null;
+      if (document.activeElement !== els.manual) {
+        els.manual.value = decision.teams[0].join("\n") +
+          (decision.teams[1].length
+            ? "\n\n" + decision.teams[1].join("\n") : "");
+      }
+      roster.setRoster(named);
+      setScreenScanStatus(
+        `👁 Watching — roster updated ${when} ` +
+        `(${decision.names.length} players). Fix any OCR misreads ` +
+        "in the manual box; watch keeps updating as the lobby changes.");
+    } else if (decision.action === "no-lobby") {
+      if (w.hasRoster) {
+        w.hasRoster = false;
+        w.appliedKey = null;
+        w.sessionId = null;
+        setScreenScanStatus(
+          `👁 Watching — no lobby roster on screen ${when} (in game ` +
+          "or menu?). Keeping the last roster; the feed can take " +
+          "over again.");
+      } else if (w.lastAction !== "no-lobby") {
+        setScreenScanStatus(
+          "👁 Watching — no lobby roster seen yet. Join or host a " +
+          "Direct Strike lobby and it will appear here.");
+      }
+    } else if (decision.action === "unusable" &&
+               w.lastAction !== "unusable") {
+      setScreenScanStatus(
+        `👁 Watching — read ${decision.names.length} names but ` +
+        "couldn't place the teams safely, so nothing was applied. " +
+        "Make sure the whole lobby roster is visible.");
+    }
+    w.lastAction = decision.action;
+  }
+  function maybeWatchOcr(w) {
+    if (watchState !== w || w.ocrBusy) return;
+    const now = Date.now();
+    if (now - w.lastCheckAt < WATCH_FRAME_INTERVAL_MS) return;
+    w.lastCheckAt = now;
+    if (!w.video.videoWidth) return;
+    let signature;
+    try {
+      signature = grabSignature(w.video);
+    } catch (e) {
+      console.warn("[screen-watch] signature failed", e);
+      return;
+    }
+    const forced = now - w.lastOcrAt >= WATCH_FORCE_OCR_MS;
+    if (!forced && !frameChanged(signature, w.lastSignature)) return;
+    w.ocrBusy = true; // one OCR at a time; frames drop while busy
+    const canvas = grabFrameCanvas(w.video);
+    console.debug("[screen-watch] OCR",
+                  `${canvas.width}x${canvas.height}`,
+                  forced ? "(forced re-check)" : "(frame changed)");
+    ocrCanvas(canvas, true).then((text) => {
+      if (watchState !== w) return;
+      w.lastSignature = signature;
+      w.lastOcrAt = Date.now();
+      w.ocrErrors = 0;
+      applyWatchOcrText(w, text);
+    }).catch((e) => {
+      if (watchState !== w) return;
+      w.ocrErrors += 1;
+      console.warn("[screen-watch] OCR failed", e);
+      const detail = `${(e && e.name) || "Error"}: ${(e && e.message) || e}`;
+      if (w.ocrErrors >= 3) {
+        stopWatch("error",
+          `👁 Watch stopped — OCR failed 3 times (${detail}). ` +
+          "One-shot scan / manual names still work.");
+      } else {
+        setScreenScanStatus(
+          `👁 Watching — OCR hiccup (${detail}), retrying…`);
+      }
+    }).finally(() => { w.ocrBusy = false; });
+  }
+  function watchLoop(w) {
+    if (w.video.requestVideoFrameCallback) {
+      const tick = () => {
+        if (watchState !== w) return;
+        maybeWatchOcr(w);
+        w.rvfcId = w.video.requestVideoFrameCallback(tick);
+      };
+      w.rvfcId = w.video.requestVideoFrameCallback(tick);
+    } else {
+      // No frame callbacks: timer fallback. Chrome throttles timers
+      // in hidden tabs (to 1/min after ~5 min), so background watch
+      // may lag badly in such browsers — documented in README.
+      w.timerId = setInterval(() => maybeWatchOcr(w), 1000);
+    }
+  }
+  function stopWatch(reason, message) {
+    const w = watchState;
+    if (!w) return;
+    watchState = null;
+    watchGeneration += 1;
+    if (w.rvfcId && w.video.cancelVideoFrameCallback) {
+      w.video.cancelVideoFrameCallback(w.rvfcId);
+    }
+    if (w.timerId) clearInterval(w.timerId);
+    w.stream.getTracks().forEach((track) => track.stop());
+    w.video.srcObject = null;
+    if (reason === "manual") {
+      config.watch_preferred = false;
+      saveConfig();
+    }
+    applyWatchUi();
+    setScreenScanStatus(message || (reason === "ended"
+      ? "👁 Screen sharing ended — watch stopped. Click " +
+        "👁 Watch my screen to re-arm."
+      : "👁 Watch stopped."));
+    console.debug("[screen-watch] stopped:", reason);
+  }
+  async function startWatch() {
+    if (watchState) { stopWatch("manual"); return; }
+    if (screenScanBusy) {
+      setScreenScanStatus("📷 A screen scan is already running — " +
+                          "wait for it to finish, then try again.");
+      return;
+    }
+    if (!navigator.mediaDevices ||
+        !navigator.mediaDevices.getDisplayMedia) {
+      console.warn("[screen-watch] getDisplayMedia unavailable");
+      setScreenScanStatus(
+        "👁 Screen capture isn't available in this browser " +
+        "(needs HTTPS + a desktop browser). Paste or drop " +
+        "a screenshot instead, or use manual names.");
+      return;
+    }
+    const generation = ++watchGeneration;
+    screenScanBusy = true;
+    els.screenWatch.disabled = true;
+    // Visible feedback BEFORE the picker call, same frame as click.
+    setScreenScanStatus(
+      "👁 Opening screen picker — pick your StarCraft II window. " +
+      "Chrome won't let this page preselect it; that's by design.");
+    let stream;
+    let pickerSettled = false;
+    const pickerTimer = setTimeout(() => {
+      if (pickerSettled || generation !== watchGeneration) return;
+      console.warn("[screen-watch] picker did not settle in",
+                   SCREEN_PICKER_TIMEOUT_MS, "ms — resetting");
+      watchGeneration += 1; // invalidate the pending picker
+      screenScanReset();
+      applyWatchUi();
+      setScreenScanStatus(
+        "👁 The screen picker didn't respond — watch reset. " +
+        "Click 👁 Watch my screen again, or paste/drop a lobby " +
+        "screenshot onto this page instead.");
+    }, SCREEN_PICKER_TIMEOUT_MS);
+    try {
+      stream = await requestDisplayStream();
+    } catch (e) {
+      pickerSettled = true;
+      clearTimeout(pickerTimer);
+      console.warn("[screen-watch] picker rejected",
+                   (e && e.name) || e, (e && e.message) || "");
+      screenScanReset();
+      applyWatchUi();
+      if (generation === watchGeneration) {
+        setScreenScanStatus(screenCaptureErrorText(e));
+      }
+      return;
+    }
+    pickerSettled = true;
+    clearTimeout(pickerTimer);
+    if (generation !== watchGeneration) {
+      console.warn("[screen-watch] picker resolved after timeout; " +
+                   "stopping tracks");
+      stream.getTracks().forEach((track) => track.stop());
+      return;
+    }
+    const video = document.createElement("video");
+    video.muted = true;
+    video.playsInline = true;
+    video.srcObject = stream;
+    try {
+      await video.play();
+      await Promise.race([
+        video.requestVideoFrameCallback
+          ? new Promise((resolve) =>
+              video.requestVideoFrameCallback(resolve))
+          : new Promise((resolve) => setTimeout(resolve, 300)),
+        new Promise((_, reject) => setTimeout(() => reject(new Error(
+          "no frame arrived from the shared window (is it " +
+          "minimized?)")), 5000)),
+      ]);
+      if (!video.videoWidth || !video.videoHeight) {
+        throw new Error("shared window produced an empty frame");
+      }
+    } catch (e) {
+      console.warn("[screen-watch] first frame failed", e);
+      stream.getTracks().forEach((track) => track.stop());
+      screenScanReset();
+      applyWatchUi();
+      if (generation === watchGeneration) {
+        setScreenScanStatus(
+          `👁 Watch failed (${(e && e.name) || "Error"}: ` +
+          `${(e && e.message) || e}). Manual name entry below ` +
+          "still works.");
+      }
+      return;
+    }
+    if (generation !== watchGeneration) {
+      stream.getTracks().forEach((track) => track.stop());
+      return;
+    }
+    const w = {
+      stream, video, lastSignature: null, lastCheckAt: 0,
+      lastOcrAt: 0, ocrBusy: false, ocrErrors: 0, appliedKey: null,
+      hasRoster: false, sessionId: null, lastAction: null,
+      rvfcId: null, timerId: null,
+    };
+    watchState = w;
+    screenScanBusy = false;
+    config.watch_preferred = true;
+    saveConfig();
+    const track = stream.getVideoTracks()[0];
+    if (track) {
+      // User ended sharing from Chrome's own UI.
+      track.addEventListener("ended", () => {
+        if (watchState === w) stopWatch("ended");
+      });
+    }
+    applyWatchUi();
+    setScreenScanStatus(
+      "👁 Watching your StarCraft II window — roster updates as " +
+      "players join/leave. Alt-tab to the game freely; frames are " +
+      "read locally and never uploaded. Stop here or via Chrome's " +
+      "sharing bar.");
+    console.debug("[screen-watch] started",
+                  `${video.videoWidth}x${video.videoHeight}`,
+                  video.requestVideoFrameCallback
+                    ? "(frame callbacks)" : "(timer fallback)");
+    watchLoop(w);
+    maybeWatchOcr(w);
+  }
+  els.screenWatch.addEventListener("click", startWatch);
   els.screenScan.addEventListener("click", scanScreen);
   if (!navigator.mediaDevices ||
       !navigator.mediaDevices.getDisplayMedia) {
     els.screenScan.disabled = true;
+    els.screenWatch.disabled = true;
     els.screenScanHint.textContent =
       "Screen capture needs HTTPS and a desktop browser, so the " +
-      "button is disabled here — but you can still paste or drop a " +
+      "buttons are disabled here — but you can still paste or drop a " +
       "lobby screenshot onto this page, or type names manually. " +
       "OCR runs locally; the image never leaves your browser.";
   }
@@ -2640,6 +3105,13 @@ if (typeof document !== "undefined") {
   els.tag.value = config.battletag;
   applyScanningUi();
   applySoundUi();
+  applyWatchUi();
+  if (config.watch_preferred && els.screenScanStatus) {
+    // Mirrored element only: don't clobber the main status line.
+    els.screenScanStatus.textContent =
+      "👁 Screen watch was on last time — one click re-arms it " +
+      "(Chrome requires you to pick the window each session).";
+  }
   if (!config.battletag) {
     setStatus("First run: enter your BattleTag above (Name#1234) — or " +
               "use “Don't know your feed tag? Find it” while sitting " +
@@ -2662,8 +3134,13 @@ if (typeof module !== "undefined" && module.exports) {
     findMyLobby, lobbyRoster, namedLobbyTeams, scanLobbyResult,
     scanStatusText, scanStatusLine, clearStatusText,
     parseFeedTimestamp, feedObservedAt, formatFeedAge, FeedPollScheduler,
-    extractNamesFromOcr, extractTeamsFromOcr, OCR_STOPWORDS,
+    extractNamesFromOcr, extractTeamsFromOcr, extractOcrGroups,
+    OCR_STOPWORDS,
     screenCaptureErrorText, SCREEN_PICKER_TIMEOUT_MS,
+    displayMediaConstraints, frameSignature, frameChangeRatio,
+    frameChanged, orientOcrTeams, watchRosterDecision,
+    feedShouldYieldToWatch,
+    WATCH_FRAME_INTERVAL_MS, WATCH_FORCE_OCR_MS, WATCH_CHANGE_RATIO,
     regionName, finderQueryName, findFeedTagMatches, playerColor,
     playerFlags, verdict, rosterVerdict, estimateStrength, laneMatchups,
     laneText, laneSwapAdvice, lobbyMetrics, formatLobbyMetrics,

@@ -228,14 +228,27 @@ results — it fills in (and sets your region) for you.
 The status line shows the feed snapshot's age (*"feed 40s old"*):
 sc2arcade refreshes it only every ~30-50s, so a lobby you just created
 may not appear until their next snapshot. To skip that wait — or for
-private lobbies the feed never sees — click **📷 Scan my screen**: pick
-your StarCraft II window, and the page grabs one frame and reads the
-roster names with OCR (Tesseract.js, loaded from CDN on first use only),
-splits the teams, and looks everyone up. Pasting or dropping a lobby
-screenshot onto the page does the same. The screenshot is processed
-locally in your browser and never uploaded; sharing stops after the
-one frame. OCR misreads happen — names land in the manual box so you
-can fix and re-look-up.
+private lobbies the feed never sees — use the screen controls at the
+top of the page. **👁 Watch my screen** is the persistent version:
+pick your StarCraft II window once (browsers deliberately cannot
+preselect it for you — that choice is yours, by platform design; the
+page only steers the picker toward window surfaces and excludes
+itself) and the roster updates itself as players join/leave, even
+while you alt-tab to the game. It re-reads the screen only when the
+picture changes, supersedes the laggy feed while it can see a lobby,
+and never wipes the roster when you tab into a game or menu. Your
+preference to watch is remembered, so re-arming next session is one
+click plus the picker. **📷 Scan my screen** reads a single frame
+instead; pasting or dropping a lobby screenshot onto the page does
+the same. OCR (Tesseract.js, loaded from CDN on first use only) runs
+locally in your browser; frames are never uploaded, and sharing
+stops when you toggle watch off, use Chrome's stop-sharing bar, or
+close the tab. Watch uses some CPU while it's on. OCR misreads
+happen — names land in the manual box so you can fix and re-look-up.
+Background behavior depends on frame callbacks: in Chrome the watch
+keeps running with the tab hidden; in browsers without
+`requestVideoFrameCallback` it falls back to a timer, which hidden
+tabs throttle hard, so background updates may lag there.
 
 Honest differences from the desktop app:
 
@@ -298,7 +311,9 @@ for up to 10 minutes.
   (team-split with a blank line when the Team 1 / Team 2 headers are
   read). The web version's **📷 Scan my screen** does the same from a
   browser screen-share frame or a pasted/dropped screenshot, and looks
-  the names up immediately when the team split is read.
+  the names up immediately when the team split is read; **👁 Watch my
+  screen** keeps the share alive and re-reads on change (see Web
+  version above).
   Setup: `pip install Pillow pytesseract` and install the Tesseract binary
   from https://github.com/UB-Mannheim/tesseract/wiki (default install path
   is auto-detected by pytesseract only if it's on PATH — if not, add
@@ -327,7 +342,8 @@ for up to 10 minutes.
   shows *"feed Ns old"*), so a lobby you just created — or one that
   fills and starts very fast — may appear late or only briefly.
   Polling is every 2s in a lobby, aligned to their refresh when idle.
-  Screen OCR (above) reads your own lobby instantly and has no lag.
+  Screen OCR / watch (above) reads your own lobby instantly and has
+  no lag.
 - **Names are BattleTags** (`Name#1234`) in the feed; ds-rating is searched
   by the name part, preferring NA + exact match + most games. A player whose
   in-game character name differs from their BattleTag name, or a common name
