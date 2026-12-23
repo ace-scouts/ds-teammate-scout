@@ -2266,7 +2266,7 @@ if (typeof document !== "undefined") {
   // ---------------------------------------------------------- controls
   function applyScanningUi() {
     els.toggle.textContent = scanningOn
-      ? "● Scanning: ON" : "○ Scanning: OFF — turn on to scout";
+      ? "● Automatic Scanning: ON" : "○ Automatic Scanning: OFF — turn on to scout";
     els.toggle.className = "toggle " + (scanningOn ? "on" : "off primary-action");
     els.toggle.setAttribute("aria-pressed", String(scanningOn));
     refreshScanStatus();
@@ -2291,13 +2291,13 @@ if (typeof document !== "undefined") {
     setScanning(false,
       `🎮 Game started (detected via ${source}) — scanning` +
       `${wasWatching ? " and screen watch" : ""} turned OFF to be ` +
-      "kind to the APIs. Turn ● Scanning back on next lobby.");
+      "kind to the APIs. Turn ● Automatic Scanning back on next lobby.");
     console.debug("[game-start] auto-off via", source);
   }
   els.toggle.addEventListener("click", () => {
     setScanning(!scanningOn, scanningOn
-      ? "Scanning OFF — no auto-polling. 🔍 Scan lobby now still works one-shot."
-      : `Scanning ON — polling lobby feed every ${LOBBY_POLL_SECONDS}s. ` +
+      ? "Automatic Scanning OFF — no auto-polling. 🔍 Scan lobby now still works one-shot."
+      : `Automatic Scanning ON — polling lobby feed every ${LOBBY_POLL_SECONDS}s. ` +
         "It turns itself off when your game starts (Settings).");
   });
   els.scanNow.addEventListener("click", manualScan);
@@ -3338,8 +3338,8 @@ if (typeof document !== "undefined") {
   } else if (scanningOn) {
     setStatus("Watching for your lobby…");
   } else {
-    setStatus("Scanning is OFF (opt-in, kind to the APIs) — click " +
-              "○ Scanning: OFF above to start scouting, or 🔍 Scan " +
+    setStatus("Automatic Scanning is OFF (opt-in, kind to the APIs) — click " +
+              "○ Automatic Scanning: OFF above to start scouting, or 🔍 Scan " +
               "lobby now for a one-shot scan.");
   }
   watch();

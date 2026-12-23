@@ -694,8 +694,8 @@ assert ds.player_color(banned_p) == "banned"
 assert ds.player_color(rated(6109)) == "green"
 
 # --- scanning toggle: indicator states, persistence, status line ---
-assert ds.scanning_button_state(True)[0] == "● Scanning: ON"
-assert ds.scanning_button_state(False)[0].startswith("○ Scanning: OFF")
+assert ds.scanning_button_state(True)[0] == "● Automatic Scanning: ON"
+assert ds.scanning_button_state(False)[0].startswith("○ Automatic Scanning: OFF")
 assert ds.scanning_button_state(True)[1] != ds.scanning_button_state(False)[1]
 assert ds.scanning_from_config({}) is False           # opt-in default OFF
 assert ds.scanning_from_config({"scanning": False}) is False

@@ -10,7 +10,7 @@
      version query users can get new HTML with stale JS/CSS for up to
      10 minutes (a button with no handler, etc.). Bump ?v= on BOTH
      asset references below on EVERY docs/ change. -->
-<link rel="stylesheet" href="style.css?v=20261222d">
+<link rel="stylesheet" href="style.css?v=20261223a">
 </head>
 <body>
 <header>
@@ -26,12 +26,12 @@
       <input id="battletag" type="text" size="16" placeholder="YourName#1234"
              autocomplete="off" spellcheck="false">
     </label>
-    <button id="scan-toggle" type="button" class="toggle off primary-action"
-            aria-pressed="false">○ Scanning: OFF — turn on to scout</button>
     <button id="scan-now" type="button" class="primary">🔍 Scan lobby now (F5)</button>
+    <button id="scan-toggle" type="button" class="toggle off primary-action"
+            aria-pressed="false">○ Automatic Scanning: OFF — turn on to scout</button>
     <button id="clear" type="button">🧹 Clear</button>
   </section>
-  <p class="hint"><strong>Scanning starts OFF</strong> — turn it on when
+  <p class="hint"><strong>Automatic Scanning starts OFF</strong> — turn it on when
   you're lobby-hunting (kind to the community APIs); it turns itself off
   when your game starts. Enter your BattleTag (<code>Name#1234</code>) and join a
   <strong>public</strong> Direct Strike lobby. Note: the number sc2arcade lists
@@ -202,6 +202,6 @@
   Stats can be incomplete or stale; use your own judgment in lobbies.</p>
 </footer>
 
-<script src="app.js?v=20261222d"></script>
+<script src="app.js?v=20261223a"></script>
 </body>
 </html>

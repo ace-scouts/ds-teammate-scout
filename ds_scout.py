@@ -1029,8 +1029,8 @@ def scanning_button_state(on):
     """(label, bg, fg) for the scanning toggle: text + indicator dot +
     color, unmistakable at a glance."""
     if on:
-        return ("● Scanning: ON", "#1a7f37", "white")
-    return ("○ Scanning: OFF — turn on to scout", "#1f6feb", "white")
+        return ("● Automatic Scanning: ON", "#1a7f37", "white")
+    return ("○ Automatic Scanning: OFF — turn on to scout", "#1f6feb", "white")
 
 
 def scan_status_line(on, last_summary=None, feed_age=None):
@@ -2352,8 +2352,8 @@ def main():
     elif scanning_on:
         _status0 = "Watching for your lobby…"
     else:
-        _status0 = ("Scanning is OFF (opt-in, kind to the APIs) — click "
-                    "○ Scanning: OFF above to start scouting, or 🔍 Scan "
+        _status0 = ("Automatic Scanning is OFF (opt-in, kind to the APIs) — click "
+                    "○ Automatic Scanning: OFF above to start scouting, or 🔍 Scan "
                     "lobby now for a one-shot scan.")
     status = tk.StringVar(value=_status0)
     battletag_var = tk.StringVar(value=scout.config["battletag"])
@@ -2368,15 +2368,6 @@ def main():
     top = tk.Frame(root); top.pack(fill="x", padx=8, pady=6)
     tk.Label(top, text="BattleTag:").pack(side="left")
     tk.Entry(top, textvariable=battletag_var, width=16).pack(side="left", padx=4)
-    # Auto-scanning ON/OFF toggle with indicator (command wired below).
-    # Replaces the old "Watch lobby feed" checkbox.
-    _label, _bg, _fg = scanning_button_state(scanning_on)
-    toggle_button = tk.Button(top, text=_label,
-                              font=("Segoe UI", 10, "bold"),
-                              bg=_bg, fg=_fg,
-                              activebackground=_bg, activeforeground=_fg,
-                              padx=10, pady=2)
-    toggle_button.pack(side="left", padx=4)
     # Manual one-shot lobby scan (command wired below, once the watcher
     # exists). Distinct from "Scan screen (OCR)" further down: this
     # polls the sc2arcade lobby feed right now.
@@ -2386,6 +2377,15 @@ def main():
                             activebackground="#388bfd", activeforeground="white",
                             padx=10, pady=2)
     scan_button.pack(side="left", padx=4)
+    # Auto-scanning ON/OFF toggle with indicator (command wired below).
+    # Replaces the old "Watch lobby feed" checkbox.
+    _label, _bg, _fg = scanning_button_state(scanning_on)
+    toggle_button = tk.Button(top, text=_label,
+                              font=("Segoe UI", 10, "bold"),
+                              bg=_bg, fg=_fg,
+                              activebackground=_bg, activeforeground=_fg,
+                              padx=10, pady=2)
+    toggle_button.pack(side="left", padx=4)
     clear_button = tk.Button(top, text="🧹 Clear",
                              font=("Segoe UI", 10, "bold"),
                              padx=10, pady=2)
@@ -2661,10 +2661,10 @@ def main():
 
     def toggle_scanning():
         on = not scanning_var.get()
-        set_scanning(on, "Scanning ON — polling lobby feed every "
+        set_scanning(on, "Automatic Scanning ON — polling lobby feed every "
                      f"{LOBBY_POLL_SECONDS}s. It turns itself off "
                      "when your game starts." if on else
-                     "Scanning OFF — no auto-polling. "
+                     "Automatic Scanning OFF — no auto-polling. "
                      "🔍 Scan lobby now still works one-shot.")
 
     toggle_button.configure(command=toggle_scanning)
@@ -3258,7 +3258,7 @@ def main():
             False,
             "🎮 Game started — scanning"
             + (" and screen watch" if was_watching else "")
-            + " turned OFF to be kind to the APIs. Turn ● Scanning "
+            + " turned OFF to be kind to the APIs. Turn ● Automatic Scanning "
               "back on next lobby.")
         was_in_lobby[0] = False
 

@@ -50,7 +50,7 @@ roster, lanes, score, and verdict in a native window.*
    unchanged. It only looks up new/changed players; cached stats aren't
    re-fetched. (Not to confuse with **Scan screen (OCR)** below, which
    screenshots the screen.)
-   The **● Scanning: ON** (green) / **○ Scanning: OFF — turn on to
+   The **● Automatic Scanning: ON** (green) / **○ Scanning: OFF — turn on to
    scout** toggle turns auto-polling on/off — OFF means no polling at
    all, manual scan still works; ON resumes polling immediately.
    **Scanning is opt-in: it starts OFF** (kind to the community APIs)
