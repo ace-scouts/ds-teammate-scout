@@ -1068,15 +1068,16 @@ function ocrNameMatches(name, target) {
     editDistance(a, b) <= 1;
 }
 function isOcrFragmentName(name, hasRace = false) {
-  // Bare 3-letter lowercase token with no race word and no clan:
-  // clan-tag/clrome fragment ("lon" under Killpretty, Dec 23 2026
-  // 23:41), not a player, when a real name shares the box. A real
-  // short name reads with its race dropdown ("alm Terran").
+  // Bare 3-letter token (lowercase "lon" under Killpretty Dec 23
+  // 23:41; capitalized "Lia" Dec 24 01:01) with no race word and
+  // no clan: clan-tag/chrome fragment, not a player, when a real
+  // name shares the box. A real short name reads with its race
+  // dropdown ("alm Terran"). All-caps 3-letter names survive.
   return !hasRace && !String(name || "").includes("<") &&
-    /^[a-z]{3}$/.test(stripClan(name));
+    /^([a-z]{3}|[A-Z][a-z]{2})$/.test(stripClan(name));
 }
 const OCR_CHROME_MISREADS = new Set(["teerex", "terex", "terann",
-  "protossx", "randorn", "ernpty"]);
+  "protossx", "randorn", "ernpty", "yahoolian"]); // yahoolian: invented in private lobby, Dec 24 01:01
 function isOcrChromeFuzzy(name, hasRace = false) {
   // Race/chrome word misread as a player ("teerex", Josh Dec 23
   // 23:43, likely Terran dropdown text). Bare lowercase only; a
@@ -1339,10 +1340,12 @@ function watchRosterDecision(prevKey, groups, selfName, boxTeams = false,
         (b, i) => occupancy[i] && boxEvidence(b, i) &&
                   b.length < occupancy[i].expected)) {
       return { action: "partial", reason: "incomplete-box",
-               key, teams, names, occupancy, slots: orientedSlots };
+               key, teams, names, occupancy, slots: orientedSlots,
+               selfName };
     }
     return { action: key === prevKey ? "unchanged" : "apply",
-             reason: null, key, teams, names, slots: orientedSlots };
+             reason: null, key, teams, names, slots: orientedSlots,
+             selfName };
   }
   const clean = (groups || []).filter((g) => g && g.length);
   const names = clean.flat().slice(0, 12);
@@ -1387,7 +1390,7 @@ function watchRosterDecision(prevKey, groups, selfName, boxTeams = false,
     (n) => stripClan(n).toLowerCase()).join(",")).join("|");
   return {
     action: key === prevKey ? "unchanged" : "apply",
-    reason: null, key, teams, names,
+    reason: null, key, teams, names, selfName,
   };
 }
 function createWatchGuard() {
@@ -1399,10 +1402,12 @@ function guardWatchDecision(guard, decision, nowMs = Date.now()) {
   // Regression guard (Josh, Dec 23 2026: static full lobby, watch
   // re-OCR'd and the roster shrank). OCR reads vary; an established
   // roster must not be overwritten by one weaker read.
-  //  - Growth (superset of established names) and same-set changes
-  //    (team switches, reorders) apply immediately.
-  //  - A read that loses an established name — shrink, removal, or
-  //    a name degrading into a different read — must repeat
+  //  - Growth, same-set changes, and same-size-or-larger reads
+  //    with changed names apply immediately (latest read wins;
+  //    Josh Dec 24 01:01: same-size name swap was held).
+  //  - Confirmation only when the total count shrinks, or self
+  //    disappears/degrades beyond fuzzy match. A shrinking read
+  //    must repeat
   //    identically WATCH_SHRINK_CONFIRM_READS times before it
   //    applies. Until then: action "hold", established roster kept.
   //    Genuine leaves/switches still register, a few seconds later
@@ -1489,6 +1494,16 @@ function guardWatchDecision(guard, decision, nowMs = Date.now()) {
   }
   const nameSet = (teams) => new Set((teams || []).flat().map(
     (n) => stripClan(n).toLowerCase()));
+  const selfLost = (appliedTeams, dec) => {
+    // Self was established and the new read has no fuzzy self:
+    // disappearance/degradation confirms even at same size.
+    if (!dec.selfName || !appliedTeams) return false;
+    const had = appliedTeams.flat().some(
+      (n) => ocrNameMatches(n, dec.selfName));
+    const has = (dec.teams || []).flat().some(
+      (n) => ocrNameMatches(n, dec.selfName));
+    return had && !has;
+  };
   if (decision.action === "partial") {
     // Incomplete box read (names < 3 - EMPTY - A.I.). Speed rule
     // (Josh Dec 23 2026 23:41 "way too slow"): a partial read that
@@ -1499,10 +1514,11 @@ function guardWatchDecision(guard, decision, nowMs = Date.now()) {
     const appliedNames0 = guard.appliedTeams
       ? nameSet(guard.appliedTeams) : new Set();
     const newNames0 = nameSet(decision.teams);
-    const loses0 = [...appliedNames0].some((n) => !newNames0.has(n));
     const gained0 = [...newNames0].filter(
       (n) => !appliedNames0.has(n)).length;
-    if (!guard.appliedTeams || !loses0 || gained0 >= 2) {
+    const selfLost0 = selfLost(guard.appliedTeams, decision);
+    if (!guard.appliedTeams || gained0 >= 2 ||
+        (!selfLost0 && newNames0.size >= appliedNames0.size)) {
       guard.appliedTeams = decision.teams;
       guard.appliedKey = decision.key;
       guard.appliedAt = nowMs;
@@ -1547,10 +1563,11 @@ function guardWatchDecision(guard, decision, nowMs = Date.now()) {
   }
   const appliedNames = nameSet(applied);
   const newNames = nameSet(decision.teams);
-  const losesName = [...appliedNames].some((n) => !newNames.has(n));
   const gainedNames = [...newNames].filter(
     (n) => !appliedNames.has(n)).length;
-  if (!losesName || gainedNames >= 2) {
+  if (gainedNames >= 2 ||
+      (!selfLost(applied, decision) &&
+       newNames.size >= appliedNames.size)) {
     guard.appliedTeams = decision.teams;
     guard.appliedKey = decision.key;
     guard.appliedAt = nowMs;
@@ -1693,6 +1710,7 @@ const OCR_STOPWORDS = new Set([
   // Host-added A.I. slots are not players: never look them up or
   // count them toward roster completeness / game-start detection.
   "computer", "elite", "cheater", "difficulty", "add",
+  "public", "make", "private",
 ]);
 const OCR_RACE_WORDS = new Set(["terran", "zerg", "protoss", "random"]);
 function extractOcrGroups(text) {
@@ -1717,7 +1735,10 @@ function extractOcrGroups(text) {
     return key;
   };
   for (const rawLine of String(text || "").split(/\r?\n/)) {
-    let line = rawLine.replace(/^[\s|[\]{}]+|[\s|[\]{}]+$/g, "");
+    // Leading symbol junk ("@ ShssaUATOH", Dec 24 01:01) is OCR
+    // noise before a real name; strip it (keep "<" clan starts).
+    let line = rawLine.replace(/^[^A-Za-z<]+/, "")
+      .replace(/[\s|[\]{}]+$/g, "");
     if (!line) continue;
     // A.I. slot labels ("Computer", "Elite A.I.", "Add A.I.") are
     // host-added non-players — skip the whole line.

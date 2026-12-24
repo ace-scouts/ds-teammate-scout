@@ -294,10 +294,11 @@ assert.deepStrictEqual(app.extractNamesFromOcr(
   const g6 = app.guardWatchDecision(guard, dec(switched, g5.key));
   assert.strictEqual(g6.action, "apply");
   assert.deepStrictEqual(g6.teams, switched);
-  // one-for-one degradation held; >=2 new names = lobby change
+  // same-size changed names apply immediately, latest wins
+  // (Josh Dec 24 01:01; was held as one-for-one degradation)
   const degraded = [["Jonas", "MateB", "OppA"], ["XSF", "OppB", "OppC"]];
   assert.strictEqual(
-    app.guardWatchDecision(guard, dec(degraded, g6.key)).action, "hold");
+    app.guardWatchDecision(guard, dec(degraded, g6.key)).action, "apply");
   const newLobby = [["Jonas", "XDwowXD", "Xotag"],
                     ["Mogis", "RainWizard", "BloodStorm"]];
   const g8 = app.guardWatchDecision(guard, dec(newLobby, g6.key));
@@ -564,11 +565,60 @@ assert.deepStrictEqual(app.extractNamesFromOcr(
   assert.strictEqual(applied.action, "apply");
   assert.ok(Date.now() - t0 < 5, "growth apply must be instant");
   assert.deepStrictEqual(applied.teams, [["Killpretty", "Jonas"], []]);
-  // shrink partial still confirms (genuine removal protection)
-  const shrink = app.watchRosterDecision(applied.key,
+  // same-size swap applies; true shrink still confirms
+  const swap = app.watchRosterDecision(applied.key,
     [["Jonas", "Other"], []], "jonas", true, fullOcc);
   assert.strictEqual(
+    app.guardWatchDecision(guard, swap).action, "apply");
+  const shrink = app.watchRosterDecision(swap.key,
+    [["Jonas"], []], "jonas", true,
+    [{ empty: 2, ai: 0, expected: 1 }, fullOcc[1]]);
+  assert.strictEqual(
     app.guardWatchDecision(guard, shrink).action, "hold");
+}
+
+
+// --- Lia fragment + same-size swap (Josh Dec 24 01:01): roster
+// Jonas/SASSQUATCH/PROVENMLG, next read slots Lia/Jonas/PROVENMLG
+// held by guard. Exact debug raw; private-lobby photo layout
+// (names+clan only, no race dropdowns, MAKE PUBLIC, EMPTY x3,
+// invented "yahoolian" not a player).
+{
+  const raw = "Lia\nrz g |\nJonas(Host)\n<CO19>\nF— re\n" +
+    "@ ShssaUATOH\nPROVENMLG\n<M1A5US>\nRandom, WV";
+  assert.deepStrictEqual(app.teamsFromBoxTexts([raw, ""], "jonas"),
+    [["<CO19> Jonas", "ShssaUATOH", "<M1A5US> PROVENMLG"], []]);
+  assert.deepStrictEqual(
+    app.slotsFromBoxTexts([raw, ""])[0].map((x) => x.name),
+    ["Jonas", "ShssaUATOH", "PROVENMLG"]);
+  assert.ok(app.isOcrFragmentName("Lia"));
+  assert.ok(!app.isOcrFragmentName("alm", true));
+  assert.ok(!app.isOcrFragmentName("ACE"));
+  const priv = ["Jonas(Host)\n<CO19>\nSASSQUATCH\nPROVENMLG\n" +
+    "<M1A5US>\nyahoolian\nMAKE PUBLIC", "EMPTY\nEMPTY\nEMPTY"];
+  assert.deepStrictEqual(app.teamsFromBoxTexts(priv, "jonas"),
+    [["<CO19> Jonas", "SASSQUATCH", "<M1A5US> PROVENMLG"], []]);
+  // same-size name change applies instantly; shrink holds;
+  // self degraded beyond fuzzy holds even at same size
+  const guard = app.createWatchGuard();
+  const d1 = app.watchRosterDecision(null,
+    [["Jonas", "SASSQUATCH", "PROVENMLG"], []], "jonas", true);
+  assert.strictEqual(app.guardWatchDecision(guard, d1).action, "apply");
+  const d2 = app.watchRosterDecision(d1.key,
+    [["Jonas", "ShssaUATOH", "PROVENMLG"], []], "jonas", true);
+  const t0 = Date.now();
+  assert.strictEqual(app.guardWatchDecision(guard, d2).action, "apply");
+  assert.ok(Date.now() - t0 < 5, "same-size apply must be instant");
+  const d3 = app.watchRosterDecision(d2.key,
+    [["Jonas", "PROVENMLG"], []], "jonas", true);
+  assert.strictEqual(app.guardWatchDecision(guard, d3).action, "hold");
+  const guard2 = app.createWatchGuard();
+  app.guardWatchDecision(guard2, d1);
+  const selfGone = { action: "apply", key: "x|", selfName: "jonas",
+    teams: [["Jxnasx", "SASSQUATCH", "PROVENMLG"], []],
+    names: ["Jxnasx", "SASSQUATCH", "PROVENMLG"] };
+  assert.strictEqual(
+    app.guardWatchDecision(guard2, selfGone).action, "hold");
 }
 
 

@@ -1419,10 +1419,10 @@ assert g5["action"] == "apply" and len(g5["names"]) == 6, g5
 switched = [["Jonas", "MateB", "OppA"], ["ZeROW", "OppB", "OppC"]]
 g6 = ds.guard_watch_decision(guard, _dec(switched, g5["key"]))
 assert g6["action"] == "apply" and g6["teams"] == switched, g6
-# name degradation one-for-one (ZeROW -> XSF) is held
+# same-size changed names apply immediately (Dec 24 01:01)
 degraded = [["Jonas", "MateB", "OppA"], ["XSF", "OppB", "OppC"]]
 g7 = ds.guard_watch_decision(guard, _dec(degraded, g6["key"]))
-assert g7["action"] == "hold" and g7["teams"] == switched, g7
+assert g7["action"] == "apply" and g7["teams"] == degraded, g7
 # genuine lobby change (>=2 new names) applies at once
 new_lobby = [["Jonas", "XDwowXD", "Xotag"],
              ["Mogis", "RainWizard", "BloodStorm"]]
@@ -1678,10 +1678,51 @@ import time as _time
 _t0 = _time.time()
 _applied = ds.guard_watch_decision(_g, _growth)
 assert _applied["action"] == "apply" and _time.time() - _t0 < 0.005
-_shrink = ds.watch_roster_decision(
+_swap = ds.watch_roster_decision(
     _applied["key"], [["Jonas", "Other"], []], "jonas", box_teams=True,
     occupancy=_full_occ)
+assert ds.guard_watch_decision(_g, _swap)["action"] == "apply"
+_shrink = ds.watch_roster_decision(
+    _swap["key"], [["Jonas"], []], "jonas", box_teams=True,
+    occupancy=[{"empty": 2, "ai": 0, "expected": 1}, _full_occ[1]])
 assert ds.guard_watch_decision(_g, _shrink)["action"] == "hold"
+
+
+# --- Lia fragment + same-size swap (Josh Dec 24 01:01), exact raw;
+# private layout: names+clan only, MAKE PUBLIC, EMPTY x3, yahoolian
+_raw = ("Lia\nrz g |\nJonas(Host)\n<CO19>\nF— re\n"
+        "@ ShssaUATOH\nPROVENMLG\n<M1A5US>\nRandom, WV")
+assert ds.teams_from_box_texts([_raw, ""]) == \
+    [["<CO19> Jonas", "ShssaUATOH", "<M1A5US> PROVENMLG"], []]
+assert [x["name"] for x in ds.slots_from_box_texts([_raw, ""])[0]] == \
+    ["Jonas", "ShssaUATOH", "PROVENMLG"]
+assert ds.is_ocr_fragment_name("Lia")
+assert not ds.is_ocr_fragment_name("alm", True)
+assert not ds.is_ocr_fragment_name("ACE")
+_priv = ["Jonas(Host)\n<CO19>\nSASSQUATCH\nPROVENMLG\n<M1A5US>\n"
+         "yahoolian\nMAKE PUBLIC", "EMPTY\nEMPTY\nEMPTY"]
+assert ds.teams_from_box_texts(_priv) == \
+    [["<CO19> Jonas", "SASSQUATCH", "<M1A5US> PROVENMLG"], []]
+_g2 = ds.create_watch_guard()
+_d1 = ds.watch_roster_decision(
+    None, [["Jonas", "SASSQUATCH", "PROVENMLG"], []], "jonas",
+    box_teams=True)
+assert ds.guard_watch_decision(_g2, _d1)["action"] == "apply"
+_d2 = ds.watch_roster_decision(
+    _d1["key"], [["Jonas", "ShssaUATOH", "PROVENMLG"], []], "jonas",
+    box_teams=True)
+_t0 = _time.time()
+assert ds.guard_watch_decision(_g2, _d2)["action"] == "apply"
+assert _time.time() - _t0 < 0.005
+_d3 = ds.watch_roster_decision(
+    _d2["key"], [["Jonas", "PROVENMLG"], []], "jonas", box_teams=True)
+assert ds.guard_watch_decision(_g2, _d3)["action"] == "hold"
+_g3 = ds.create_watch_guard()
+ds.guard_watch_decision(_g3, _d1)
+assert ds.guard_watch_decision(_g3, {
+    "action": "apply", "key": "x|", "self_name": "jonas",
+    "teams": [["Jxnasx", "SASSQUATCH", "PROVENMLG"], []],
+    "names": ["Jxnasx", "SASSQUATCH", "PROVENMLG"]})["action"] == "hold"
 
 
 # --- teerex chrome (Josh Dec 23 23:43)

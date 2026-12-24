@@ -2401,6 +2401,7 @@ OCR_STOPWORDS = {
     # Host-added A.I. slots are not players: never look them up or
     # count them toward roster completeness / game-start detection.
     "computer", "elite", "cheater", "difficulty", "add",
+    "public", "make", "private",
 }
 OCR_RACE_WORDS = {"terran", "zerg", "protoss", "random"}
 
@@ -2410,16 +2411,17 @@ def _ocr_name_key(name):
 
 
 def is_ocr_fragment_name(name, has_race=False):
-    """Bare 3-letter lowercase token, no race/clan: clan/chrome
-    fragment ("lon" under Killpretty, Dec 23 2026 23:41), not a
-    player when a real name shares the box. Real short names read
-    with their race dropdown ("alm Terran")."""
+    """Bare 3-letter token (lowercase "lon" Dec 23 23:41;
+    capitalized "Lia" Dec 24 01:01), no race/clan: fragment, not
+    a player when a real name shares the box. Real short names
+    read with race dropdown ("alm Terran"); all-caps survive."""
     return not has_race and "<" not in str(name or "") and \
-        bool(re.fullmatch(r"[a-z]{3}", strip_clan(name or "")))
+        bool(re.fullmatch(r"[a-z]{3}|[A-Z][a-z]{2}",
+                          strip_clan(name or "")))
 
 
 OCR_CHROME_MISREADS = {"teerex", "terex", "terann", "protossx",
-                       "randorn", "ernpty"}
+                       "randorn", "ernpty", "yahoolian"}
 
 
 def is_ocr_chrome_fuzzy(name, has_race=False):
@@ -2493,7 +2495,9 @@ def _extract_ocr_teams(text):
         return key
 
     for raw_line in (text or "").splitlines():
-        line = raw_line.strip(" |[]{}")
+        # Leading symbol junk ("@ ShssaUATOH", Dec 24 01:01).
+        line = re.sub(r"^[^A-Za-z<]+", "", raw_line)
+        line = line.strip(" |[]{}")
         if not line:
             continue
         # A.I. slot labels ("Computer", "Elite A.I.", "Add A.I.")
@@ -3134,10 +3138,12 @@ def watch_roster_decision(prev_key, groups, self_name, box_teams=False,
                 for i in (0, 1)):
             return {"action": "partial", "reason": "incomplete-box",
                     "key": key, "teams": teams, "names": names,
-                    "occupancy": occupancy, "slots": oriented_slots}
+                    "occupancy": occupancy, "slots": oriented_slots,
+                    "self_name": self_name}
         return {"action": "unchanged" if key == prev_key else "apply",
                 "reason": None, "key": key, "teams": teams,
-                "names": names, "slots": oriented_slots}
+                "names": names, "slots": oriented_slots,
+                "self_name": self_name}
     clean = [g for g in (groups or []) if g]
     names = [n for g in clean for n in g][:12]
     self_key = (self_name or "").lower()
@@ -3175,7 +3181,8 @@ def watch_roster_decision(prev_key, groups, self_name, box_teams=False,
     key = "|".join(",".join(strip_clan(n).lower() for n in block)
                    for block in teams)
     return {"action": "unchanged" if key == prev_key else "apply",
-            "reason": None, "key": key, "teams": teams, "names": names}
+            "reason": None, "key": key, "teams": teams, "names": names,
+            "self_name": self_name}
 
 
 def create_watch_guard():
@@ -3189,10 +3196,10 @@ def guard_watch_decision(guard, decision, now=None):
     """Regression guard (Josh, Dec 23 2026: static full lobby,
     watch re-OCR'd and the roster shrank). Mirrors
     guardWatchDecision in docs/app.js.
-      - Growth (superset) and same-set changes (team switches)
-        apply immediately.
-      - A read losing an established name (shrink / removal /
-        name degrading into a different read) must repeat
+      - Growth, same-set, and same-size-or-larger changed-name
+        reads apply immediately (latest wins, Dec 24 01:01).
+      - Confirmation only on total shrink or self lost/degraded;
+        a shrinking read must repeat
         identically WATCH_SHRINK_CONFIRM_READS times; until then
         action "hold" keeps the established roster. Caller
         re-OCRs faster while pending, so genuine leaves still
@@ -3259,6 +3266,18 @@ def guard_watch_decision(guard, decision, now=None):
         return {strip_clan(n).lower()
                 for block in (teams or []) for n in block}
 
+    def self_lost(applied_teams, dec):
+        # Self established, new read has no fuzzy self: confirms
+        # even at same size (Dec 24 01:01 guard rule).
+        sn = dec.get("self_name")
+        if not sn or not applied_teams:
+            return False
+        had = any(ocr_name_matches(n, sn)
+                  for b in applied_teams for n in b)
+        has = any(ocr_name_matches(n, sn)
+                  for b in (dec.get("teams") or []) for n in b)
+        return had and not has
+
     if decision["action"] == "partial":
         # Incomplete box read. Speed rule (Josh Dec 23 23:41): a
         # partial losing no established name is growth — apply
@@ -3266,8 +3285,10 @@ def guard_watch_decision(guard, decision, now=None):
         applied0 = name_set(guard["applied_teams"]) \
             if guard["applied_teams"] else set()
         new0 = name_set(decision["teams"])
-        if not guard["applied_teams"] or not (applied0 - new0) \
-                or len(new0 - applied0) >= 2:
+        if not guard["applied_teams"] \
+                or len(new0 - applied0) >= 2 \
+                or (not self_lost(guard["applied_teams"], decision)
+                    and len(new0) >= len(applied0)):
             guard.update(applied_teams=decision["teams"],
                          applied_key=decision["key"],
                          applied_at=now,
@@ -3308,9 +3329,9 @@ def guard_watch_decision(guard, decision, now=None):
         return decision
     applied_names = name_set(applied)
     new_names = name_set(decision["teams"])
-    loses_name = bool(applied_names - new_names)
     gained = len(new_names - applied_names)
-    if not loses_name or gained >= 2:
+    if gained >= 2 or (not self_lost(applied, decision)
+                       and len(new_names) >= len(applied_names)):
         guard.update(applied_teams=decision["teams"],
                      applied_key=decision["key"], applied_at=now,
                      applied_slots=decision.get("slots"),
