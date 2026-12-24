@@ -1080,8 +1080,19 @@ function slotsFromBoxText(text) {
       .replace(/\(\s*pending\.+\s*\)/gi, " ")
       .replace(/\s+/g, " ").trim();
     if (!line) continue;
-    if (/^empty\b/i.test(line)) {
-      slots.push({ name: null, state: "empty", race: null });
+    const emptyTokens = (line.match(/\bempty\b/gi) || []).length;
+    if (emptyTokens) {
+      // OCR may merge slot rows into one line ("Jonas(Host) <CO19>
+      // EMPTY EMPTY", Josh solo-host Dec 23 2026): the name before
+      // the EMPTY labels is a player slot, each EMPTY its own slot.
+      const before = line.replace(/\bempty\b/gi, " ").trim();
+      const names = before ? extractOcrGroups(before).flat() : [];
+      if (names.length && slots.length < 3) {
+        slots.push({ name: names[0], state: "player", race: null });
+      }
+      for (let i = 0; i < emptyTokens && slots.length < 3; i++) {
+        slots.push({ name: null, state: "empty", race: null });
+      }
       continue;
     }
     if (/\b(a\.?i\.?|computer)\b/i.test(line) &&
@@ -1221,7 +1232,18 @@ function watchRosterDecision(prevKey, groups, selfName, boxTeams = false,
                reason: names.length ? "self-absent" : null,
                key: null, teams: null, names };
     }
-    if (names.length < 2) {
+    // Solo-host lobby (Josh, Dec 23 2026 23:32): Jonas + EMPTY
+    // slots, opponent box blank, is a real 1-player lobby, not
+    // no-lobby. Require EMPTY/A.I. slot evidence so a lone name
+    // read off menu chrome still doesn't register.
+    const selfBox = blocks.findIndex(hasSelf);
+    const slotEvidence = selfBox >= 0 && (
+      (occupancy && occupancy[selfBox] &&
+       (occupancy[selfBox].empty > 0 || occupancy[selfBox].ai > 0)) ||
+      (slotTeams && slotTeams[selfBox] && slotTeams[selfBox].some(
+        (sl) => sl.state === "empty" || sl.state === "ai")));
+    if (names.length < 2 &&
+        !(names.length === 1 && selfBox >= 0 && slotEvidence)) {
       return { action: "no-lobby", reason: null,
                key: null, teams: null, names };
     }
@@ -1237,8 +1259,18 @@ function watchRosterDecision(prevKey, groups, selfName, boxTeams = false,
     // The guard holds the established roster and re-OCRs sooner;
     // identical partial reads confirm eventually (name truly
     // unreadable / slot truly occupied by an unparsed label).
+    // A wholly blank box (no names, no EMPTY/A.I. labels, slots
+    // unknown) carries no occupancy evidence: expected=3 there is
+    // an artifact, not three missed players. Skip it; the guard
+    // still confirms any genuine shrink it would imply.
+    const boxEvidence = (b, i) => b.length > 0 ||
+      (occupancy[i] && (occupancy[i].empty > 0 ||
+                        occupancy[i].ai > 0)) ||
+      (slotTeams && slotTeams[i] && slotTeams[i].some(
+        (sl) => sl.state !== "unknown"));
     if (occupancy && key !== prevKey && blocks.some(
-        (b, i) => occupancy[i] && b.length < occupancy[i].expected)) {
+        (b, i) => occupancy[i] && boxEvidence(b, i) &&
+                  b.length < occupancy[i].expected)) {
       return { action: "partial", reason: "incomplete-box",
                key, teams, names, occupancy, slots: orientedSlots };
     }
@@ -1629,7 +1661,13 @@ function extractOcrGroups(text) {
     // whole line fails the name pattern and the player vanishes.
     line = line.replace(/\s*\(\s*pending\.*\s*\)/i, "")
                .replace(/\s+pending\.+\s*$/i, "")
+               // EMPTY slot labels merged onto the name row by OCR
+               // ("Jonas(Host) <CO19> EMPTY EMPTY") are slot chrome,
+               // not part of the name; without this the whole line
+               // fails the name patterns and the player vanishes.
+               .replace(/\bempty\b/gi, " ")
                .replace(/\s+/g, " ").trim();
+    if (!line) { pendingClanFor = null; continue; }
     let added = null;
     for (const bm of line.matchAll(/([A-Za-z][A-Za-z0-9_]{2,})#\d{3,}/g)) {
       added = add(bm[1]);
@@ -1641,6 +1679,15 @@ function extractOcrGroups(text) {
         (m[3] === undefined ||
          OCR_RACE_WORDS.has(m[3].toLowerCase()))) {
       pendingClanFor = add(`<${m[1]}> ${m[2]}`);
+      continue;
+    }
+    // Name with clan tag after it on the same merged row:
+    // "Jonas <CO19>" (clan sits under the name; OCR merges rows).
+    m = /^([A-Za-z][A-Za-z0-9_]{2,15})\s*<([^>]{1,12})>(?:\s+([A-Za-z]+))?$/
+      .exec(line);
+    if (m && !OCR_STOPWORDS.has(m[1].toLowerCase()) &&
+        (m[3] === undefined || OCR_RACE_WORDS.has(m[3].toLowerCase()))) {
+      pendingClanFor = add(`<${m[2]}> ${m[1]}`);
       continue;
     }
     m = /^([A-Za-z][A-Za-z0-9_]{2,15})(?:\s+([A-Za-z]+))?$/.exec(line);
@@ -1688,11 +1735,12 @@ function boxOccupancyFromTexts(texts) {
   // team. Returns [{empty, ai, expected}, ...] per box.
   return [0, 1].map((i) => {
     const text = String((texts && texts[i]) || "");
-    let empty = 0, ai = 0;
+    // Count labels as tokens, not lines: OCR merges slot rows
+    // ("Jonas(Host) <CO19> EMPTY EMPTY" is 2 empty slots).
+    let empty = (text.match(/\bempty\b/gi) || []).length;
+    let ai = 0;
     for (const rawLine of text.split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (/^empty\b/i.test(line)) empty++;
-      else if (/\b(a\.?i\.?|computer)\b/i.test(line)) ai++;
+      if (/\b(a\.?i\.?|computer)\b/i.test(rawLine.trim())) ai++;
     }
     empty = Math.min(empty, 3);
     ai = Math.min(ai, 3 - empty);

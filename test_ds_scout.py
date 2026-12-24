@@ -1499,6 +1499,44 @@ for _i in range(ds.WATCH_SHRINK_CONFIRM_READS - 1):
         guard4, partial_read)["action"] == "partial"
 assert ds.guard_watch_decision(guard4, partial_read)["action"] == "apply"
 
+
+# --- solo-host lobby (Josh live bug, Dec 23 2026 23:32): exact
+# debug raw box1 "Jonas(Host) <CO19> EMPTY EMPTY", box2 blank.
+_solo_texts = ["Jonas(Host) <CO19> EMPTY EMPTY", ""]
+assert ds.teams_from_box_texts(_solo_texts) == [["<CO19> Jonas"], []]
+assert ds.box_occupancy_from_texts(_solo_texts)[0] == \
+    {"empty": 2, "ai": 0, "expected": 1}
+assert [s["state"] for s in ds.slots_from_box_texts(_solo_texts)[0]] == \
+    ["player", "empty", "empty"]
+_solo = ds.watch_roster_decision(
+    None, ds.teams_from_box_texts(_solo_texts), "jonas",
+    box_teams=True, occupancy=ds.box_occupancy_from_texts(_solo_texts),
+    slot_teams=ds.slots_from_box_texts(_solo_texts))
+assert _solo["action"] == "apply", _solo
+assert _solo["teams"] == [["<CO19> Jonas"], []]
+_guard_solo = ds.create_watch_guard()
+assert ds.guard_watch_decision(_guard_solo, _solo)["action"] == "apply"
+_full_occ = [{"empty": 0, "ai": 0, "expected": 3}] * 2
+_full = ds.watch_roster_decision(
+    _solo["key"],
+    [["Jonas", "MateA", "MateB"], ["OppA", "OppB", "OppC"]],
+    "jonas", box_teams=True, occupancy=_full_occ)
+assert _full["action"] == "apply"
+# growth solo -> full applies immediately (superset)
+assert ds.guard_watch_decision(_guard_solo, _full)["action"] == "apply"
+# lone self name with NO slot evidence stays no-lobby (menu chrome)
+_lone = ds.watch_roster_decision(
+    None, [["Jonas"], []], "jonas", box_teams=True,
+    occupancy=_full_occ)
+assert _lone["action"] == "no-lobby", _lone
+_solo2_texts = ["Jonas(Host)\n<CO19>\nEMPTY\nEMPTY", ""]
+_solo2 = ds.watch_roster_decision(
+    None, ds.teams_from_box_texts(_solo2_texts), "jonas",
+    box_teams=True,
+    occupancy=ds.box_occupancy_from_texts(_solo2_texts),
+    slot_teams=ds.slots_from_box_texts(_solo2_texts))
+assert _solo2["action"] == "apply", _solo2
+
 # --- guard clear paths: never stale-forever ---
 guard5 = ds.create_watch_guard()
 t0 = 1000000.0

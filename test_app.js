@@ -381,6 +381,48 @@ assert.deepStrictEqual(app.extractNamesFromOcr(
     app.guardWatchDecision(guard4, partialRead).action, "apply");
 }
 
+
+// --- solo-host lobby (Josh live bug, Dec 23 2026 23:32): exact
+// debug raw box1 "Jonas(Host) <CO19> EMPTY EMPTY", box2 blank.
+// Was classified no-lobby (names<2; blank box expected=3).
+{
+  const texts = ["Jonas(Host) <CO19> EMPTY EMPTY", ""];
+  assert.deepStrictEqual(app.teamsFromBoxTexts(texts),
+    [["<CO19> Jonas"], []]);
+  assert.deepStrictEqual(app.boxOccupancyFromTexts(texts)[0],
+    { empty: 2, ai: 0, expected: 1 });
+  assert.deepStrictEqual(
+    app.slotsFromBoxTexts(texts)[0].map((s) => s.state),
+    ["player", "empty", "empty"]);
+  const solo = app.watchRosterDecision(null,
+    app.teamsFromBoxTexts(texts), "jonas", true,
+    app.boxOccupancyFromTexts(texts), app.slotsFromBoxTexts(texts));
+  assert.strictEqual(solo.action, "apply");
+  assert.deepStrictEqual(solo.teams, [["<CO19> Jonas"], []]);
+  const guardSolo = app.createWatchGuard();
+  assert.strictEqual(
+    app.guardWatchDecision(guardSolo, solo).action, "apply");
+  // growth solo -> full applies immediately (superset)
+  const fullOcc = [{ empty: 0, ai: 0, expected: 3 },
+                   { empty: 0, ai: 0, expected: 3 }];
+  const full = app.watchRosterDecision(solo.key,
+    [["Jonas", "MateA", "MateB"], ["OppA", "OppB", "OppC"]],
+    "jonas", true, fullOcc);
+  assert.strictEqual(full.action, "apply");
+  assert.strictEqual(
+    app.guardWatchDecision(guardSolo, full).action, "apply");
+  // lone self name with NO slot evidence stays no-lobby (menu)
+  const lone = app.watchRosterDecision(null, [["Jonas"], []],
+    "jonas", true, fullOcc, null);
+  assert.strictEqual(lone.action, "no-lobby");
+  // multiline form of the same lobby also registers
+  const texts2 = ["Jonas(Host)\n<CO19>\nEMPTY\nEMPTY", ""];
+  const solo2 = app.watchRosterDecision(null,
+    app.teamsFromBoxTexts(texts2), "jonas", true,
+    app.boxOccupancyFromTexts(texts2), app.slotsFromBoxTexts(texts2));
+  assert.strictEqual(solo2.action, "apply");
+}
+
 // --- guard clear paths: never stale-forever
 {
   const dec = (teams, prev = null, occ = null) =>

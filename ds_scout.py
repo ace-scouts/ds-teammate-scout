@@ -2467,7 +2467,13 @@ def _extract_ocr_teams(text):
         # the whole line fails the name pattern and the player vanishes.
         line = re.sub(r"\s*\(\s*pending\.*\s*\)", "", line, flags=re.I)
         line = re.sub(r"\s+pending\.+\s*$", "", line, flags=re.I)
+        # EMPTY labels merged onto the name row ("Jonas(Host)
+        # <CO19> EMPTY EMPTY") are slot chrome, not the name.
+        line = re.sub(r"\bempty\b", " ", line, flags=re.I)
         line = re.sub(r"\s+", " ", line).strip()
+        if not line:
+            pending_clan_for = None
+            continue
         added = None
         # BattleTag form Name#1234 (anywhere in the line).
         for m in re.finditer(r"([A-Za-z][A-Za-z0-9_]{2,})#\d{3,}", line):
@@ -2482,6 +2488,14 @@ def _extract_ocr_teams(text):
                 and (m.group(3) is None
                      or m.group(3).lower() in OCR_RACE_WORDS):
             pending_clan_for = add(f"<{m.group(1)}> {m.group(2)}")
+            continue
+        # Name with clan tag after it on a merged row: "Jonas <CO19>".
+        m = re.fullmatch(r"([A-Za-z][A-Za-z0-9_]{2,15})\s*"
+                         r"<([^>]{1,12})>(?:\s+([A-Za-z]+))?", line)
+        if m and m.group(1).lower() not in OCR_STOPWORDS \
+                and (m.group(3) is None
+                     or m.group(3).lower() in OCR_RACE_WORDS):
+            pending_clan_for = add(f"<{m.group(2)}> {m.group(1)}")
             continue
         # Bare name, optionally with a trailing race word ("Name Zerg").
         m = re.fullmatch(r"([A-Za-z][A-Za-z0-9_]{2,15})"
@@ -2536,13 +2550,12 @@ def box_occupancy_from_texts(texts):
     out = []
     for i in (0, 1):
         text = (texts[i] if texts and len(texts) > i else "") or ""
-        empty = ai = 0
-        for raw_line in text.splitlines():
-            line = raw_line.strip()
-            if re.match(r"empty\b", line, re.I):
-                empty += 1
-            elif re.search(r"\b(a\.?i\.?|computer)\b", line, re.I):
-                ai += 1
+        # Count EMPTY labels as tokens: OCR merges slot rows
+        # ("Jonas(Host) <CO19> EMPTY EMPTY" is 2 empty slots).
+        empty = len(re.findall(r"\bempty\b", text, re.I))
+        ai = sum(1 for raw_line in text.splitlines()
+                 if re.search(r"\b(a\.?i\.?|computer)\b",
+                              raw_line.strip(), re.I))
         empty = min(empty, 3)
         ai = min(ai, 3 - empty)
         out.append({"empty": empty, "ai": ai,
@@ -2814,9 +2827,21 @@ def slots_from_box_text(text):
             raw_line.strip(), flags=re.I)).strip()
         if not line:
             continue
-        if re.match(r"empty\b", line, re.I):
-            slots.append({"name": None, "state": "empty",
-                          "race": None})
+        empty_tokens = len(re.findall(r"\bempty\b", line, re.I))
+        if empty_tokens:
+            # OCR may merge slot rows ("Jonas(Host) <CO19> EMPTY
+            # EMPTY"): name before labels is a player slot.
+            before = re.sub(r"\bempty\b", " ", line,
+                            flags=re.I).strip()
+            names = [n for g in _extract_ocr_teams(before)
+                     for n in g] if before else []
+            if names and len(slots) < 3:
+                slots.append({"name": names[0], "state": "player",
+                              "race": None})
+            for _ in range(empty_tokens):
+                if len(slots) < 3:
+                    slots.append({"name": None, "state": "empty",
+                                  "race": None})
             continue
         if re.search(r"\b(a\.?i\.?|computer)\b", line, re.I) and \
                 not re.match(r"[A-Za-z][A-Za-z0-9_]{2,}\s+"
@@ -2969,7 +2994,20 @@ def watch_roster_decision(prev_key, groups, self_name, box_teams=False,
         if self_key and names and not any(has_self_b(b) for b in blocks):
             return {"action": "no-lobby", "reason": "self-absent",
                     "key": None, "teams": None, "names": names}
-        if len(names) < 2:
+        # Solo-host lobby: self + EMPTY slots, opponent box blank,
+        # is a real 1-player lobby. Require slot evidence so a
+        # lone menu-chrome name still doesn't register.
+        self_box = next((i for i, b in enumerate(blocks)
+                         if has_self_b(b)), -1)
+        slot_evidence = self_box >= 0 and (
+            (occupancy and occupancy[self_box] and
+             (occupancy[self_box]["empty"] > 0 or
+              occupancy[self_box]["ai"] > 0)) or
+            (slot_teams and slot_teams[self_box] and any(
+                sl["state"] in ("empty", "ai")
+                for sl in slot_teams[self_box])))
+        if len(names) < 2 and not (
+                len(names) == 1 and self_box >= 0 and slot_evidence):
             return {"action": "no-lobby", "reason": None, "key": None,
                     "teams": None, "names": names}
         teams = orient_ocr_teams(blocks, self_name)
@@ -2983,8 +3021,17 @@ def watch_roster_decision(prev_key, groups, self_name, box_teams=False,
         # EMPTY-slot ground truth: fewer names than expected in a
         # box = incomplete read, not a smaller team. Guard holds
         # established roster / confirms repeated partial reads.
+        def box_evidence(b, i):
+            # Wholly blank box: no occupancy evidence; expected=3
+            # is an artifact, not three missed players.
+            return bool(b) or (occupancy[i] and
+                               (occupancy[i]["empty"] > 0 or
+                                occupancy[i]["ai"] > 0)) or \
+                (slot_teams and slot_teams[i] and any(
+                    sl["state"] != "unknown" for sl in slot_teams[i]))
         if occupancy and key != prev_key and any(
-                occupancy[i] and len(blocks[i]) < occupancy[i]["expected"]
+                occupancy[i] and box_evidence(blocks[i], i) and
+                len(blocks[i]) < occupancy[i]["expected"]
                 for i in (0, 1)):
             return {"action": "partial", "reason": "incomplete-box",
                     "key": key, "teams": teams, "names": names,
