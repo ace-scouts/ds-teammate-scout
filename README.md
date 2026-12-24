@@ -338,7 +338,7 @@ Honest differences from the desktop app:
   a proxy. Out of the box the page uses the project's own **Cloudflare
   Worker** (`ds-scout-proxy.ace-scouts.workers.dev`, allowlisted to
   sc2arcade.com + ds-rating.com), with a direct fetch and a few public
-  proxies (allorigins, codetabs, corsproxy.io) as fallbacks. If you'd
+  proxies (allorigins, codetabs) as fallbacks. If you'd
   rather run your own Worker (free tier is plenty), create one with the
   snippet below, deploy it, and paste its URL
   (e.g. `https://your-worker.workers.dev/?url=`) into the page's

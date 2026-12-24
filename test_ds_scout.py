@@ -1491,12 +1491,9 @@ assert leave_read["action"] == "apply", leave_read
 assert ds.guard_watch_decision(guard3, leave_read)["action"] == "hold"
 accepted = ds.guard_watch_decision(guard3, leave_read)
 assert accepted["action"] == "apply" and len(accepted["names"]) == 5
-# partial with no established roster: held, then confirmed partial
-# reads apply as best available
+# partial with no established roster: applies immediately (speed,
+# Josh Dec 23 23:41; confirmation only for shrink/removal)
 guard4 = ds.create_watch_guard()
-for _i in range(ds.WATCH_SHRINK_CONFIRM_READS - 1):
-    assert ds.guard_watch_decision(
-        guard4, partial_read)["action"] == "partial"
 assert ds.guard_watch_decision(guard4, partial_read)["action"] == "apply"
 
 
@@ -1655,6 +1652,36 @@ assert ds.habit_cache_fresh(
 assert not ds.habit_cache_fresh(
     {"_habit_ts": _time.time() - ds.HABIT_CACHE_TTL - 1,
      "early_gas_sampled_games": 15})
+
+
+# --- Killpretty/lon live bug (Josh Dec 23 2026 23:41)
+_box = "Team 1\nKillpretty (Host\nlon\nJonas"
+assert ds.teams_from_box_texts([_box, ""]) == [["Killpretty", "Jonas"], []]
+assert [x["name"] for x in ds.slots_from_box_texts([_box, ""])[0]] == \
+    ["Killpretty", "Jonas", None]
+_box2 = "Team 1\nKillpretty (Host )\nlon\nJonas\nDreadzy"
+assert ds.teams_from_box_texts([_box2, ""]) == \
+    [["Killpretty", "Jonas", "Dreadzy"], []]
+assert ds.extract_names_from_ocr("alm Terran\nJonas Protoss") == \
+    ["alm", "Jonas"]
+_full_occ = [{"empty": 0, "ai": 0, "expected": 3}] * 2
+_g = ds.create_watch_guard()
+_solo2 = ds.watch_roster_decision(
+    None, [["Jonas"], []], "jonas", box_teams=True,
+    occupancy=[{"empty": 2, "ai": 0, "expected": 1}, _full_occ[1]])
+assert ds.guard_watch_decision(_g, _solo2)["action"] == "apply"
+_growth = ds.watch_roster_decision(
+    _solo2["key"], [["Killpretty", "Jonas"], []], "jonas",
+    box_teams=True, occupancy=_full_occ)
+assert _growth["action"] == "partial"
+import time as _time
+_t0 = _time.time()
+_applied = ds.guard_watch_decision(_g, _growth)
+assert _applied["action"] == "apply" and _time.time() - _t0 < 0.005
+_shrink = ds.watch_roster_decision(
+    _applied["key"], [["Jonas", "Other"], []], "jonas", box_teams=True,
+    occupancy=_full_occ)
+assert ds.guard_watch_decision(_g, _shrink)["action"] == "hold"
 
 print("offline tests: ALL PASS")
 print("sample verdict:", v)

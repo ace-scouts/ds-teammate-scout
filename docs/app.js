@@ -69,7 +69,8 @@ const AUTO_PROXIES = [
   "",
   "https://api.allorigins.win/raw?url=",
   "https://api.codetabs.com/v1/proxy?quest=",
-  "https://corsproxy.io/?url=",
+  // corsproxy.io dropped Dec 23 2026: returns HTTP 401 without an
+  // API key, and as last in chain its 401 masked the real error.
 ];
 
 // ---------------------------------------------------------------- utilities
@@ -867,7 +868,7 @@ function screenCaptureErrorText(e) {
  * below only steer the picker's defaults: window surfaces preferred,
  * this tab excluded (no feedback loop), no "share this tab instead"
  * prompt, no system audio. */
-const WATCH_FRAME_INTERVAL_MS = 2500; // min gap between change checks
+const WATCH_FRAME_INTERVAL_MS = 1000; // min gap between change checks
 const WATCH_FORCE_OCR_MS = 30000;     // re-OCR anyway this often, in
                                       // case change detection missed
 const WATCH_SIGNATURE_W = 160;        // downscaled signature size
@@ -877,7 +878,7 @@ const WATCH_CHANGE_RATIO = 0.001;     // >0.1% of samples strongly
 const WATCH_SHRINK_CONFIRM_READS = 3; // identical weaker reads needed
                                       // before a roster may shrink /
                                       // lose an established name
-const WATCH_PENDING_FORCE_OCR_MS = 5000; // re-OCR cadence while a
+const WATCH_PENDING_FORCE_OCR_MS = 2000; // re-OCR cadence while a
                                       // weaker read awaits confirmation
 const WATCH_CLEAR_LAG_MS = 60000;     // roster kept, marked stale,
                                       // this long after lobby gone
@@ -1066,6 +1067,14 @@ function ocrNameMatches(name, target) {
   return b.length >= 4 && Math.abs(a.length - b.length) <= 1 &&
     editDistance(a, b) <= 1;
 }
+function isOcrFragmentName(name, hasRace = false) {
+  // Bare 3-letter lowercase token with no race word and no clan:
+  // clan-tag/clrome fragment ("lon" under Killpretty, Dec 23 2026
+  // 23:41), not a player, when a real name shares the box. A real
+  // short name reads with its race dropdown ("alm Terran").
+  return !hasRace && !String(name || "").includes("<") &&
+    /^[a-z]{3}$/.test(stripClan(name));
+}
 function slotsFromBoxText(text) {
   // Slot-based roster: exactly the box's slot rows in order, each
   // {name, state: player|empty|ai|unknown, race}. Race is the
@@ -1074,9 +1083,10 @@ function slotsFromBoxText(text) {
   // lobby has no slot to live in.
   const slots = [];
   for (const rawLine of String(text || "").split(/\r?\n/)) {
-    if (slots.length >= 3) break;
+    if (slots.length >= 6) break; // extra candidates: fragment
+                                  // filter below may drop some
     let line = rawLine.trim()
-      .replace(/\(\s*host\s*\)/gi, " ")
+      .replace(/\(\s*host\b[^)]*\)?/gi, " ")
       .replace(/\(\s*pending\.+\s*\)/gi, " ")
       .replace(/\s+/g, " ").trim();
     if (!line) continue;
@@ -1087,10 +1097,10 @@ function slotsFromBoxText(text) {
       // the EMPTY labels is a player slot, each EMPTY its own slot.
       const before = line.replace(/\bempty\b/gi, " ").trim();
       const names = before ? extractOcrGroups(before).flat() : [];
-      if (names.length && slots.length < 3) {
+      if (names.length && slots.length < 6) {
         slots.push({ name: names[0], state: "player", race: null });
       }
-      for (let i = 0; i < emptyTokens && slots.length < 3; i++) {
+      for (let i = 0; i < emptyTokens && slots.length < 6; i++) {
         slots.push({ name: null, state: "empty", race: null });
       }
       continue;
@@ -1110,10 +1120,16 @@ function slotsFromBoxText(text) {
     // Unparseable lines (headers, clan second lines, chrome) are
     // not slots; occupancy/partial logic covers missed names.
   }
-  while (slots.length < 3) {
-    slots.push({ name: null, state: "unknown", race: null });
+  const hasLongName = slots.some((sl) => sl.state === "player" &&
+    stripClan(sl.name).length >= 5);
+  const kept = (hasLongName
+    ? slots.filter((sl) => !(sl.state === "player" &&
+        isOcrFragmentName(sl.name, Boolean(sl.race))))
+    : slots).slice(0, 3);
+  while (kept.length < 3) {
+    kept.push({ name: null, state: "unknown", race: null });
   }
-  return slots;
+  return kept;
 }
 function slotsFromBoxTexts(texts) {
   return [slotsFromBoxText(texts && texts[0]),
@@ -1420,12 +1436,31 @@ function guardWatchDecision(guard, decision, nowMs = Date.now()) {
       nowMs - guard.appliedAt > WATCH_GUARD_STALE_MS) {
     clearGuard(); // stale established roster: new session
   }
+  const nameSet = (teams) => new Set((teams || []).flat().map(
+    (n) => stripClan(n).toLowerCase()));
   if (decision.action === "partial") {
-    // Incomplete box read (names < 3 - EMPTY - A.I.): never apply
-    // on first sight. Identical partial reads confirm after
-    // WATCH_SHRINK_CONFIRM_READS (then it is the best available
-    // roster); until then hold established, or report partial
-    // with nothing applied yet.
+    // Incomplete box read (names < 3 - EMPTY - A.I.). Speed rule
+    // (Josh Dec 23 2026 23:41 "way too slow"): a partial read that
+    // loses no established name is growth (EMPTY label missed /
+    // player mid-join) — apply immediately, re-OCR fills the rest.
+    // Only a partial that would shrink/remove/degrade an
+    // established name confirms over repeated identical reads.
+    const appliedNames0 = guard.appliedTeams
+      ? nameSet(guard.appliedTeams) : new Set();
+    const newNames0 = nameSet(decision.teams);
+    const loses0 = [...appliedNames0].some((n) => !newNames0.has(n));
+    const gained0 = [...newNames0].filter(
+      (n) => !appliedNames0.has(n)).length;
+    if (!guard.appliedTeams || !loses0 || gained0 >= 2) {
+      guard.appliedTeams = decision.teams;
+      guard.appliedKey = decision.key;
+      guard.appliedAt = nowMs;
+      guard.appliedSlots = decision.slots || null;
+      guard.pendingKey = null;
+      guard.pendingCount = 0;
+      return { ...decision, action: "apply", reason: null,
+               provisional: true };
+    }
     if (guard.pendingKey === decision.key) guard.pendingCount++;
     else { guard.pendingKey = decision.key; guard.pendingCount = 1; }
     if (guard.pendingCount >= WATCH_SHRINK_CONFIRM_READS) {
@@ -1449,8 +1484,6 @@ function guardWatchDecision(guard, decision, nowMs = Date.now()) {
     return { ...decision, pendingCount: guard.pendingCount };
   }
   // decision.action === "apply"
-  const nameSet = (teams) => new Set((teams || []).flat().map(
-    (n) => stripClan(n).toLowerCase()));
   const applied = guard.appliedTeams;
   if (!applied) {
     guard.appliedTeams = decision.teams;
@@ -1616,8 +1649,10 @@ function extractOcrGroups(text) {
   // when no header is present.
   const groups = [[]];
   const seen = new Map(); // name key -> [group index, position]
+  const raceSeen = new Map(); // name key -> race word read with it
   let pendingClanFor = null;
-  const add = (name) => {
+  const add = (name, hasRace = false) => {
+    if (hasRace) raceSeen.set(stripClan(name).toLowerCase(), true);
     const key = stripClan(name).toLowerCase();
     if (seen.has(key)) {
       const [gi, pos] = seen.get(key);
@@ -1655,8 +1690,10 @@ function extractOcrGroups(text) {
       pendingClanFor = null;
       continue;
     }
-    // Host marker anywhere: "Mogis(Host) Random" (photo Dec 23).
-    line = line.replace(/\s*\(\s*host\s*\)/i, "");
+    // Host marker anywhere, incl. split-paren OCR forms
+    // "Killpretty (Host" / "Killpretty (Host )" (Dec 23 23:41):
+    // without this the whole line fails the name pattern.
+    line = line.replace(/\s*\(\s*host\b[^)]*\)?/i, "");
     // "Name (Pending..)" — a joining player; without this strip the
     // whole line fails the name pattern and the player vanishes.
     line = line.replace(/\s*\(\s*pending\.*\s*\)/i, "")
@@ -1678,7 +1715,7 @@ function extractOcrGroups(text) {
     if (m && !OCR_STOPWORDS.has(m[2].toLowerCase()) &&
         (m[3] === undefined ||
          OCR_RACE_WORDS.has(m[3].toLowerCase()))) {
-      pendingClanFor = add(`<${m[1]}> ${m[2]}`);
+      pendingClanFor = add(`<${m[1]}> ${m[2]}`, Boolean(m[3]));
       continue;
     }
     // Name with clan tag after it on the same merged row:
@@ -1687,18 +1724,22 @@ function extractOcrGroups(text) {
       .exec(line);
     if (m && !OCR_STOPWORDS.has(m[1].toLowerCase()) &&
         (m[3] === undefined || OCR_RACE_WORDS.has(m[3].toLowerCase()))) {
-      pendingClanFor = add(`<${m[2]}> ${m[1]}`);
+      pendingClanFor = add(`<${m[2]}> ${m[1]}`, Boolean(m[3]));
       continue;
     }
     m = /^([A-Za-z][A-Za-z0-9_]{2,15})(?:\s+([A-Za-z]+))?$/.exec(line);
     if (m && !OCR_STOPWORDS.has(m[1].toLowerCase()) &&
         (m[2] === undefined || OCR_RACE_WORDS.has(m[2].toLowerCase()))) {
-      pendingClanFor = add(m[1]);
+      pendingClanFor = add(m[1], Boolean(m[2]));
       continue;
     }
     pendingClanFor = null;
   }
-  return groups.filter((g) => g.length);
+  return groups.map((g) => {
+    if (!g.some((n) => stripClan(n).length >= 5)) return g;
+    return g.filter((n) => !isOcrFragmentName(n,
+      raceSeen.get(stripClan(n).toLowerCase())));
+  }).filter((g) => g.length);
 }
 function extractNamesFromOcr(text) {
   return extractOcrGroups(text).flat().slice(0, 12);
@@ -2423,7 +2464,8 @@ if (typeof document !== "undefined") {
     // Key versioned when the project Worker became the default, so a
     // remembered public proxy from before doesn't shadow it.
     const saved = JSON.parse(localStorage.getItem("ds-scout:workingProxy2"));
-    if (saved && typeof saved.prefix === "string") workingProxy = saved.prefix;
+    if (saved && typeof saved.prefix === "string" &&
+        AUTO_PROXIES.includes(saved.prefix)) workingProxy = saved.prefix;
   } catch { /* none remembered */ }
   function rememberProxy(prefix) {
     workingProxy = prefix;
@@ -2454,6 +2496,7 @@ if (typeof document !== "undefined") {
       return text;
     } finally { clearTimeout(timer); }
   }
+  const proxyCooldownUntil = new Map(); // prefix -> epoch ms
   async function proxyFetch(url, validate = null) {
     let candidates;
     if (config.proxy) candidates = [config.proxy];
@@ -2461,11 +2504,17 @@ if (typeof document !== "undefined") {
       candidates = [workingProxy,
                     ...AUTO_PROXIES.filter((p) => p !== workingProxy)];
     } else candidates = AUTO_PROXIES;
-    let lastError = null;
-    for (const prefix of candidates) {
+    let firstError = null;
+    const nowMs = Date.now();
+    const live = candidates.filter(
+      (p) => (proxyCooldownUntil.get(p) || 0) <= nowMs);
+    // Circuit breaker: a dead proxy isn't retried on every lookup
+    // (sequential 12s timeouts stalled verdicts Dec 23). If every
+    // candidate is cooling down, still try the first (our Worker).
+    for (const prefix of (live.length ? live : candidates.slice(0, 1))) {
       try {
         const target = prefix ? prefix + encodeURIComponent(url) : url;
-        const text = await fetchWithTimeout(target, prefix ? 12000 : 6000);
+        const text = await fetchWithTimeout(target, prefix ? 5000 : 3000);
         if (validate && !validate(text)) {
           throw new Error("unexpected response (proxy error page?)");
         }
@@ -2473,14 +2522,15 @@ if (typeof document !== "undefined") {
         hideProxyError();
         return text;
       } catch (e) {
-        lastError = e;
+        if (!firstError) firstError = e;
+        proxyCooldownUntil.set(prefix, Date.now() + 60000);
         if (!config.proxy && prefix === workingProxy) {
           workingProxy = null; // remembered proxy died; keep trying chain
         }
       }
     }
-    const message = lastError
-      ? (lastError.name === "AbortError" ? "timed out" : lastError.message)
+    const message = firstError
+      ? (firstError.name === "AbortError" ? "timed out" : firstError.message)
       : "no proxy available";
     showProxyError(message);
     throw new Error(message);
@@ -4764,7 +4814,7 @@ if (typeof module !== "undefined" && module.exports) {
     frameChanged, orientOcrTeams, watchRosterDecision,
     createWatchGuard, guardWatchDecision, WATCH_SHRINK_CONFIRM_READS,
     WATCH_GUARD_STALE_MS, WATCH_CLEAR_LAG_MS,
-    ocrNameMatches, slotsFromBoxText, slotsFromBoxTexts,
+    ocrNameMatches, isOcrFragmentName, slotsFromBoxText, slotsFromBoxTexts,
     teamsFromSlots, slotTransition, lobbyFingerprint,
     recordHopHistory, HOP_HISTORY_CAP, HOP_HISTORY_EXPIRE_MS,
     crossCheckFeedNames, mapWithConcurrency, habitCacheFresh,

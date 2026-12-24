@@ -2409,6 +2409,15 @@ def _ocr_name_key(name):
     return strip_clan(name).lower()
 
 
+def is_ocr_fragment_name(name, has_race=False):
+    """Bare 3-letter lowercase token, no race/clan: clan/chrome
+    fragment ("lon" under Killpretty, Dec 23 2026 23:41), not a
+    player when a real name shares the box. Real short names read
+    with their race dropdown ("alm Terran")."""
+    return not has_race and "<" not in str(name or "") and \
+        bool(re.fullmatch(r"[a-z]{3}", strip_clan(name or "")))
+
+
 def _extract_ocr_teams(text):
     """Candidate names grouped by "Team N" header, in reading order.
 
@@ -2422,9 +2431,12 @@ def _extract_ocr_teams(text):
     """
     groups = [[]]
     seen = {}  # name key -> (group index, position)
+    race_seen = {}  # name key -> race word read with it
     pending_clan_for = None  # key a clan-only line may attach to
 
-    def add(name):
+    def add(name, has_race=False):
+        if has_race:
+            race_seen[_ocr_name_key(name)] = True
         key = _ocr_name_key(name)
         if key in seen:
             gi, pos = seen[key]
@@ -2462,7 +2474,8 @@ def _extract_ocr_teams(text):
             continue
         # Host marker: "Name(Host)", also before the race word
         # ("Mogis(Host) Random", photo Dec 23 2026) — strip anywhere.
-        line = re.sub(r"\s*\(\s*host\s*\)", "", line, flags=re.I)
+        # Incl. split-paren forms "Killpretty (Host" (Dec 23 23:41).
+        line = re.sub(r"\s*\(\s*host\b[^)]*\)?", "", line, flags=re.I)
         # "Name (Pending..)" — a joining player; without this strip
         # the whole line fails the name pattern and the player vanishes.
         line = re.sub(r"\s*\(\s*pending\.*\s*\)", "", line, flags=re.I)
@@ -2487,7 +2500,7 @@ def _extract_ocr_teams(text):
         if m and m.group(2).lower() not in OCR_STOPWORDS \
                 and (m.group(3) is None
                      or m.group(3).lower() in OCR_RACE_WORDS):
-            pending_clan_for = add(f"<{m.group(1)}> {m.group(2)}")
+            pending_clan_for = add(f"<{m.group(1)}> {m.group(2)}", bool(m.group(3)))
             continue
         # Name with clan tag after it on a merged row: "Jonas <CO19>".
         m = re.fullmatch(r"([A-Za-z][A-Za-z0-9_]{2,15})\s*"
@@ -2495,7 +2508,7 @@ def _extract_ocr_teams(text):
         if m and m.group(1).lower() not in OCR_STOPWORDS \
                 and (m.group(3) is None
                      or m.group(3).lower() in OCR_RACE_WORDS):
-            pending_clan_for = add(f"<{m.group(2)}> {m.group(1)}")
+            pending_clan_for = add(f"<{m.group(2)}> {m.group(1)}", bool(m.group(3)))
             continue
         # Bare name, optionally with a trailing race word ("Name Zerg").
         m = re.fullmatch(r"([A-Za-z][A-Za-z0-9_]{2,15})"
@@ -2503,10 +2516,17 @@ def _extract_ocr_teams(text):
         if m and m.group(1).lower() not in OCR_STOPWORDS \
                 and (m.group(2) is None
                      or m.group(2).lower() in OCR_RACE_WORDS):
-            pending_clan_for = add(m.group(1))
+            pending_clan_for = add(m.group(1), bool(m.group(2)))
             continue
         pending_clan_for = None
-    return [g for g in groups if g]
+    out = []
+    for g in groups:
+        if any(len(strip_clan(n)) >= 5 for n in g):
+            g = [n for n in g if not is_ocr_fragment_name(
+                n, race_seen.get(_ocr_name_key(n), False))]
+        if g:
+            out.append(g)
+    return out
 
 
 def extract_names_from_ocr(text):
@@ -2732,7 +2752,7 @@ def ocr_screen(regions=_OCR_REGION_UNSET):
 # apply the roster only when the extracted names/teams change.
 # Pure logic below is shared in spirit with docs/app.js
 # (frameSignature / watchRosterDecision) — keep thresholds in sync.
-WATCH_FRAME_INTERVAL_SECONDS = 2.5  # min gap between change checks
+WATCH_FRAME_INTERVAL_SECONDS = 1.0  # min gap between change checks
 WATCH_FORCE_OCR_SECONDS = 30        # re-OCR anyway this often
 WATCH_SIGNATURE_W = 160
 WATCH_SIGNATURE_H = 90
@@ -2740,7 +2760,7 @@ WATCH_CHANGE_RATIO = 0.001          # >0.1% samples strongly changed
 WATCH_SHRINK_CONFIRM_READS = 3      # identical weaker reads needed
                                     # before a roster may shrink /
                                     # lose an established name
-WATCH_PENDING_FORCE_OCR_SECONDS = 5  # re-OCR cadence while a weaker
+WATCH_PENDING_FORCE_OCR_SECONDS = 2  # re-OCR cadence while a weaker
                                     # read awaits confirmation
 WATCH_CLEAR_LAG_SECONDS = 60        # roster kept, marked stale,
                                     # after lobby gone (hop review)
@@ -2820,10 +2840,10 @@ def slots_from_box_text(text):
     race} x3. Race = dropdown word on the name row."""
     slots = []
     for raw_line in str(text or "").splitlines():
-        if len(slots) >= 3:
+        if len(slots) >= 6:  # fragment filter may drop some
             break
         line = re.sub(r"\s+", " ", re.sub(
-            r"\(\s*(host|pending\.+)\s*\)", " ",
+            r"\(\s*host\b[^)]*\)?|\(\s*pending\.+\s*\)", " ",
             raw_line.strip(), flags=re.I)).strip()
         if not line:
             continue
@@ -2835,11 +2855,11 @@ def slots_from_box_text(text):
                             flags=re.I).strip()
             names = [n for g in _extract_ocr_teams(before)
                      for n in g] if before else []
-            if names and len(slots) < 3:
+            if names and len(slots) < 6:
                 slots.append({"name": names[0], "state": "player",
                               "race": None})
             for _ in range(empty_tokens):
-                if len(slots) < 3:
+                if len(slots) < 6:
                     slots.append({"name": None, "state": "empty",
                                   "race": None})
             continue
@@ -2856,10 +2876,15 @@ def slots_from_box_text(text):
         if names:
             slots.append({"name": names[0], "state": "player",
                           "race": race})
-    while len(slots) < 3:
-        slots.append({"name": None, "state": "unknown",
-                      "race": None})
-    return slots
+    has_long = any(sl["state"] == "player" and
+                   len(strip_clan(sl["name"])) >= 5 for sl in slots)
+    kept = [sl for sl in slots if not (
+        has_long and sl["state"] == "player" and
+        is_ocr_fragment_name(sl["name"], bool(sl["race"])) )][:3]
+    while len(kept) < 3:
+        kept.append({"name": None, "state": "unknown",
+                     "race": None})
+    return kept
 
 
 def slots_from_box_texts(texts):
@@ -3156,10 +3181,26 @@ def guard_watch_decision(guard, decision, now=None):
     if guard["applied_teams"] and guard.get("applied_at") is not None \
             and now - guard["applied_at"] > WATCH_GUARD_STALE_SECONDS:
         clear_guard()  # stale established roster: new session
+    def name_set(teams):
+        return {strip_clan(n).lower()
+                for block in (teams or []) for n in block}
+
     if decision["action"] == "partial":
-        # Incomplete box read (names < 3 - EMPTY - A.I.): never
-        # apply on first sight; identical partial reads confirm
-        # after WATCH_SHRINK_CONFIRM_READS.
+        # Incomplete box read. Speed rule (Josh Dec 23 23:41): a
+        # partial losing no established name is growth — apply
+        # immediately. Only shrink/removal/degradation confirms.
+        applied0 = name_set(guard["applied_teams"]) \
+            if guard["applied_teams"] else set()
+        new0 = name_set(decision["teams"])
+        if not guard["applied_teams"] or not (applied0 - new0) \
+                or len(new0 - applied0) >= 2:
+            guard.update(applied_teams=decision["teams"],
+                         applied_key=decision["key"],
+                         applied_at=now,
+                         applied_slots=decision.get("slots"),
+                         pending_key=None, pending_count=0)
+            return dict(decision, action="apply", reason=None,
+                        provisional=True)
         if guard["pending_key"] == decision["key"]:
             guard["pending_count"] += 1
         else:
@@ -3184,10 +3225,6 @@ def guard_watch_decision(guard, decision, now=None):
                     "read_names": decision["names"]}
         return dict(decision, pending_count=guard["pending_count"])
     # decision action == "apply"
-    def name_set(teams):
-        return {strip_clan(n).lower()
-                for block in (teams or []) for n in block}
-
     applied = guard["applied_teams"]
     if not applied:
         guard.update(applied_teams=decision["teams"],

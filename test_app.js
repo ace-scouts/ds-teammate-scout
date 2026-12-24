@@ -371,12 +371,9 @@ assert.deepStrictEqual(app.extractNamesFromOcr(
   const accepted = app.guardWatchDecision(guard3, leaveRead);
   assert.strictEqual(accepted.action, "apply");
   assert.strictEqual(accepted.names.length, 5);
-  // partial, nothing established: held, confirmed reads apply
+  // partial, nothing established: applies immediately (speed,
+  // Josh Dec 23 23:41 — confirmation is only for shrink/removal)
   const guard4 = app.createWatchGuard();
-  for (let i = 0; i < app.WATCH_SHRINK_CONFIRM_READS - 1; i++) {
-    assert.strictEqual(
-      app.guardWatchDecision(guard4, partialRead).action, "partial");
-  }
   assert.strictEqual(
     app.guardWatchDecision(guard4, partialRead).action, "apply");
 }
@@ -530,6 +527,48 @@ assert.deepStrictEqual(app.extractNamesFromOcr(
   const cc2 = app.crossCheckFeedNames(
     [["Jona5"], ["Someone"]], [["Jonas"], ["Other"]]);
   assert.strictEqual(cc2.corrections, 0);
+}
+
+
+// --- Killpretty/lon live bug (Josh Dec 23 2026 23:41): split-paren
+// host form dropped Killpretty, fragment "lon" became a player,
+// Dreadzy joining never registered, growth partial held for
+// confirmation ("way too slow").
+{
+  const box = "Team 1\nKillpretty (Host\nlon\nJonas";
+  assert.deepStrictEqual(app.teamsFromBoxTexts([box, ""]),
+    [["Killpretty", "Jonas"], []]);
+  assert.deepStrictEqual(
+    app.slotsFromBoxTexts([box, ""])[0].map((x) => x.name),
+    ["Killpretty", "Jonas", null]);
+  const box2 = "Team 1\nKillpretty (Host )\nlon\nJonas\nDreadzy";
+  assert.deepStrictEqual(app.teamsFromBoxTexts([box2, ""]),
+    [["Killpretty", "Jonas", "Dreadzy"], []]);
+  // real short name with race word survives fragment filter
+  assert.deepStrictEqual(
+    app.extractOcrGroups("alm Terran\nJonas Protoss"),
+    [["alm", "Jonas"]]);
+  // growth partial vs established 1-player roster: instant apply
+  const fullOcc = [{ empty: 0, ai: 0, expected: 3 },
+                   { empty: 0, ai: 0, expected: 3 }];
+  const guard = app.createWatchGuard();
+  const solo = app.watchRosterDecision(null, [["Jonas"], []],
+    "jonas", true, [{ empty: 2, ai: 0, expected: 1 }, fullOcc[1]]);
+  assert.strictEqual(app.guardWatchDecision(guard, solo).action,
+    "apply");
+  const growth = app.watchRosterDecision(solo.key,
+    [["Killpretty", "Jonas"], []], "jonas", true, fullOcc);
+  assert.strictEqual(growth.action, "partial"); // EMPTY missed
+  const t0 = Date.now();
+  const applied = app.guardWatchDecision(guard, growth);
+  assert.strictEqual(applied.action, "apply");
+  assert.ok(Date.now() - t0 < 5, "growth apply must be instant");
+  assert.deepStrictEqual(applied.teams, [["Killpretty", "Jonas"], []]);
+  // shrink partial still confirms (genuine removal protection)
+  const shrink = app.watchRosterDecision(applied.key,
+    [["Jonas", "Other"], []], "jonas", true, fullOcc);
+  assert.strictEqual(
+    app.guardWatchDecision(guard, shrink).action, "hold");
 }
 
 // --- performance guards: fast path never awaits enrichment;
