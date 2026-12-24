@@ -2519,21 +2519,14 @@ if (typeof document !== "undefined") {
   // prefix + URL-encoded target. A user-set prefix is used as-is; "auto"
   // tries AUTO_PROXIES in order (project Worker first) and remembers the
   // one that worked.
+  // Cloudflare Worker is ALWAYS first (Josh Dec 23 23:46): a
+  // remembered public proxy must never shadow it. Clear any
+  // remembered proxy from earlier versions; fallbacks only run
+  // after the Worker fails in this session.
   let workingProxy = null;
-  try {
-    // Key versioned when the project Worker became the default, so a
-    // remembered public proxy from before doesn't shadow it.
-    const saved = JSON.parse(localStorage.getItem("ds-scout:workingProxy2"));
-    if (saved && typeof saved.prefix === "string" &&
-        AUTO_PROXIES.includes(saved.prefix)) workingProxy = saved.prefix;
-  } catch { /* none remembered */ }
-  function rememberProxy(prefix) {
-    workingProxy = prefix;
-    try {
-      localStorage.setItem("ds-scout:workingProxy2",
-                           JSON.stringify({ prefix }));
-    } catch { /* ignore */ }
-  }
+  try { localStorage.removeItem("ds-scout:workingProxy2"); }
+  catch { /* ignore */ }
+  function rememberProxy(prefix) { workingProxy = prefix; }
   function showProxyError(message) {
     const el = $("proxy-error");
     el.innerHTML = "⚠ Couldn't reach sc2arcade / ds-rating through the " +
@@ -2560,10 +2553,7 @@ if (typeof document !== "undefined") {
   async function proxyFetch(url, validate = null) {
     let candidates;
     if (config.proxy) candidates = [config.proxy];
-    else if (workingProxy !== null) {
-      candidates = [workingProxy,
-                    ...AUTO_PROXIES.filter((p) => p !== workingProxy)];
-    } else candidates = AUTO_PROXIES;
+    else candidates = AUTO_PROXIES; // Worker first, always
     let firstError = null;
     const nowMs = Date.now();
     const live = candidates.filter(
@@ -4882,7 +4872,7 @@ if (typeof module !== "undefined" && module.exports) {
     DEFAULT_OCR_REGIONS, normalizeOcrRegion, ocrRegionPixels,
     ocrRegionFromDrag, ocrRegionEquals, ocrRegionLabel,
     normalizeOcrRegions, ocrRegionsEqual, ocrRegionsLabel,
-    signaturesChanged, namesFromBoxText, teamsFromBoxTexts,
+    signaturesChanged, namesFromBoxText, teamsFromBoxTexts, AUTO_PROXIES,
     boxOccupancyFromTexts,
     feedShouldYieldToWatch, GameStartDetector,
     GAME_START_FEED_GONE_MS, GAME_START_WATCH_GONE_MS,

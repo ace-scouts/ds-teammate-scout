@@ -590,6 +590,11 @@ assert.deepStrictEqual(app.extractNamesFromOcr(
       2, "jonas"), ["Jonas", "Skipper"]);
 }
 
+
+// Cloudflare Worker default first, always (Josh Dec 23 23:46)
+assert.ok(app.AUTO_PROXIES[0].includes("ds-scout-proxy"));
+assert.ok(!app.AUTO_PROXIES.some((p) => p.includes("corsproxy")));
+
 // --- performance guards: fast path never awaits enrichment;
 // pure roster/verdict work stays far under countdown budget
 {
