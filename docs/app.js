@@ -1075,6 +1075,39 @@ function isOcrFragmentName(name, hasRace = false) {
   return !hasRace && !String(name || "").includes("<") &&
     /^[a-z]{3}$/.test(stripClan(name));
 }
+const OCR_CHROME_MISREADS = new Set(["teerex", "terex", "terann",
+  "protossx", "randorn", "ernpty"]);
+function isOcrChromeFuzzy(name, hasRace = false) {
+  // Race/chrome word misread as a player ("teerex", Josh Dec 23
+  // 23:43, likely Terran dropdown text). Bare lowercase only; a
+  // clan-tagged or race-accompanied name is a real player.
+  if (hasRace || String(name || "").includes("<")) return false;
+  const bare = stripClan(name);
+  if (!/^[a-z]{4,}$/.test(bare)) return false;
+  if (OCR_CHROME_MISREADS.has(bare)) return true;
+  return ["terran", "protoss", "random", "empty", "waiting",
+          "pending", "computer", "observer"].some(
+    (w) => Math.abs(w.length - bare.length) <= 2 &&
+           editDistance(bare, w) <= 2);
+}
+function ocrNameQuality(name, selfName = "") {
+  // Higher = more likely a real player; used to trim excess names
+  // down to slot occupancy. Self always survives.
+  if (selfName && ocrNameMatches(name, selfName)) return 100;
+  let q = stripClan(name).length;
+  if (String(name).includes("<")) q += 5;
+  if (/[A-Z]/.test(stripClan(name))) q += 3;
+  if (isOcrFragmentName(name)) q -= 20;
+  if (isOcrChromeFuzzy(name)) q -= 30;
+  return q;
+}
+function trimNamesToCap(names, cap, selfName = "") {
+  if (names.length <= cap) return names;
+  const ranked = names.map((n, i) => [ocrNameQuality(n, selfName) - i * 2, i])
+    .sort((a, b) => b[0] - a[0] || a[1] - b[1])
+    .slice(0, cap).map(([, i]) => i).sort((a, b) => a - b);
+  return ranked.map((i) => names[i]);
+}
 function slotsFromBoxText(text) {
   // Slot-based roster: exactly the box's slot rows in order, each
   // {name, state: player|empty|ai|unknown, race}. Race is the
@@ -1122,10 +1155,21 @@ function slotsFromBoxText(text) {
   }
   const hasLongName = slots.some((sl) => sl.state === "player" &&
     stripClan(sl.name).length >= 5);
-  const kept = (hasLongName
-    ? slots.filter((sl) => !(sl.state === "player" &&
-        isOcrFragmentName(sl.name, Boolean(sl.race))))
-    : slots).slice(0, 3);
+  let kept = slots.filter((sl) => !(sl.state === "player" &&
+    (isOcrChromeFuzzy(sl.name, Boolean(sl.race)) ||
+     (hasLongName &&
+      isOcrFragmentName(sl.name, Boolean(sl.race))))));
+  // Slot occupancy caps players: EMPTY/A.I. slots are ground
+  // truth, excess player candidates are chrome/misreads.
+  const nonPlayer = kept.filter(
+    (sl) => sl.state === "empty" || sl.state === "ai").length;
+  const maxPlayers = Math.max(0, 3 - Math.min(3, nonPlayer));
+  const playerNames = trimNamesToCap(
+    kept.filter((sl) => sl.state === "player").map((sl) => sl.name),
+    maxPlayers);
+  const keepSet = new Set(playerNames);
+  kept = kept.filter((sl) => sl.state !== "player" ||
+    keepSet.has(sl.name)).slice(0, 3);
   while (kept.length < 3) {
     kept.push({ name: null, state: "unknown", race: null });
   }
@@ -1239,6 +1283,13 @@ function watchRosterDecision(prevKey, groups, selfName, boxTeams = false,
     const self = String(selfName || "").toLowerCase();
     const hasSelf = (block) => Boolean(self) && block.some(
       (n) => ocrNameMatches(n, selfName));
+    for (let i = 0; i < 2; i++) {
+      const cap = occupancy && occupancy[i]
+        ? occupancy[i].expected : 3;
+      if (blocks[i].length > cap) {
+        blocks[i] = trimNamesToCap(blocks[i], cap, selfName);
+      }
+    }
     if (blocks.some((b) => b.length > 3)) {
       return { action: "unusable", reason: "oversized",
                key: null, teams: null, names };
@@ -1738,7 +1789,9 @@ function extractOcrGroups(text) {
   return groups.map((g) => {
     if (!g.some((n) => stripClan(n).length >= 5)) return g;
     return g.filter((n) => !isOcrFragmentName(n,
-      raceSeen.get(stripClan(n).toLowerCase())));
+        raceSeen.get(stripClan(n).toLowerCase())) &&
+      !isOcrChromeFuzzy(n,
+        raceSeen.get(stripClan(n).toLowerCase())));
   }).filter((g) => g.length);
 }
 function extractNamesFromOcr(text) {
@@ -1757,16 +1810,20 @@ function extractTeamsFromOcr(text) {
   return null;
 }
 
-function namesFromBoxText(text) {
-  // One team box's OCR text -> names in slot (lane) order. Team
-  // header inside the box is chrome; A.I./EMPTY filtered upstream.
-  return extractOcrGroups(text).flat().slice(0, 6);
+function namesFromBoxText(text, selfName = "") {
+  // One team box's OCR text -> names in slot (lane) order, capped
+  // by slot occupancy (3 - EMPTY - A.I.): excess candidates are
+  // chrome/misreads, trimmed lowest-quality first.
+  const names = extractOcrGroups(text).flat();
+  const occ = boxOccupancyFromTexts([text, ""])[0];
+  const hasSlotEvidence = occ.empty > 0 || occ.ai > 0;
+  return trimNamesToCap(names, hasSlotEvidence ? occ.expected : 3, selfName);
 }
-function teamsFromBoxTexts(texts) {
+function teamsFromBoxTexts(texts, selfName = "") {
   // [team1BoxText, team2BoxText] -> [team1Names, team2Names].
   // Box identity is the team assignment, every read, no caching.
-  return [namesFromBoxText(texts && texts[0]),
-          namesFromBoxText(texts && texts[1])];
+  return [namesFromBoxText(texts && texts[0], selfName),
+          namesFromBoxText(texts && texts[1], selfName)];
 }
 function boxOccupancyFromTexts(texts) {
   // EMPTY / A.I. slot counts per team box (Josh's idea, Dec 23
@@ -1780,8 +1837,11 @@ function boxOccupancyFromTexts(texts) {
     // ("Jonas(Host) <CO19> EMPTY EMPTY" is 2 empty slots).
     let empty = (text.match(/\bempty\b/gi) || []).length;
     let ai = 0;
+    let prevAi = false;
     for (const rawLine of text.split(/\r?\n/)) {
-      if (/\b(a\.?i\.?|computer)\b/i.test(rawLine.trim())) ai++;
+      const isAi = /\b(a\.?i\.?|computer)\b/i.test(rawLine.trim());
+      if (isAi && !prevAi) ai++; // "Elite A.I."/"Computer" = 1 slot
+      prevAi = isAi;
     }
     empty = Math.min(empty, 3);
     ai = Math.min(ai, 3 - empty);
@@ -4002,9 +4062,9 @@ if (typeof document !== "undefined") {
     // texts: [team1BoxText, team2BoxText] in box mode (assignment
     // re-derived from box membership this read — team switches and
     // host moves flip teams/orientation), or [fullFrameText].
-    const groups = boxTeams ? teamsFromBoxTexts(texts)
-                            : extractOcrGroups(texts[0]);
     const selfName = stripClan(els.tag.value).toLowerCase();
+    const groups = boxTeams ? teamsFromBoxTexts(texts, selfName)
+                            : extractOcrGroups(texts[0]);
     if (!w.guard) w.guard = createWatchGuard();
     const slotTeams = boxTeams ? slotsFromBoxTexts(texts) : null;
     const decision = guardWatchDecision(w.guard, watchRosterDecision(
@@ -4814,7 +4874,7 @@ if (typeof module !== "undefined" && module.exports) {
     frameChanged, orientOcrTeams, watchRosterDecision,
     createWatchGuard, guardWatchDecision, WATCH_SHRINK_CONFIRM_READS,
     WATCH_GUARD_STALE_MS, WATCH_CLEAR_LAG_MS,
-    ocrNameMatches, isOcrFragmentName, slotsFromBoxText, slotsFromBoxTexts,
+    ocrNameMatches, isOcrFragmentName, isOcrChromeFuzzy, trimNamesToCap, slotsFromBoxText, slotsFromBoxTexts,
     teamsFromSlots, slotTransition, lobbyFingerprint,
     recordHopHistory, HOP_HISTORY_CAP, HOP_HISTORY_EXPIRE_MS,
     crossCheckFeedNames, mapWithConcurrency, habitCacheFresh,

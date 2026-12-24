@@ -1683,6 +1683,20 @@ _shrink = ds.watch_roster_decision(
     occupancy=_full_occ)
 assert ds.guard_watch_decision(_g, _shrink)["action"] == "hold"
 
+
+# --- teerex chrome (Josh Dec 23 23:43)
+_texts = ["Jonas Protoss\nSkipper Terran\nteerex\nEMPTY",
+          "Dreadzy Zerg\nOppB Terran\nOppC Random"]
+assert ds.teams_from_box_texts(_texts, "jonas") == \
+    [["Jonas", "Skipper"], ["Dreadzy", "OppB", "OppC"]]
+assert [x["name"] for x in ds.slots_from_box_texts(_texts)[0]] == \
+    ["Jonas", "Skipper", None]
+assert ds.is_ocr_chrome_fuzzy("teerex")
+assert not ds.is_ocr_chrome_fuzzy("Dreadzy")
+assert ds.trim_names_to_cap(
+    ["teerex", "Jonas", "Skipper", "ExtraLong"], 2, "jonas") == \
+    ["Jonas", "Skipper"]
+
 print("offline tests: ALL PASS")
 print("sample verdict:", v)
 print("OCR names:", names)

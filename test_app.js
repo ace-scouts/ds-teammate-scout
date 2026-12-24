@@ -571,6 +571,25 @@ assert.deepStrictEqual(app.extractNamesFromOcr(
     app.guardWatchDecision(guard, shrink).action, "hold");
 }
 
+
+// --- teerex chrome (Josh Dec 23 23:43): race text invented as
+// player; EMPTY occupancy caps names per team.
+{
+  const texts = ["Jonas Protoss\nSkipper Terran\nteerex\nEMPTY",
+                 "Dreadzy Zerg\nOppB Terran\nOppC Random"];
+  assert.deepStrictEqual(app.teamsFromBoxTexts(texts, "jonas"),
+    [["Jonas", "Skipper"], ["Dreadzy", "OppB", "OppC"]]);
+  assert.deepStrictEqual(
+    app.slotsFromBoxTexts(texts)[0].map((x) => x.name),
+    ["Jonas", "Skipper", null]);
+  assert.ok(app.isOcrChromeFuzzy("teerex"));
+  assert.ok(!app.isOcrChromeFuzzy("Dreadzy"));
+  // excess names trimmed to occupancy, self survives
+  assert.deepStrictEqual(
+    app.trimNamesToCap(["teerex", "Jonas", "Skipper", "ExtraLong"],
+      2, "jonas"), ["Jonas", "Skipper"]);
+}
+
 // --- performance guards: fast path never awaits enrichment;
 // pure roster/verdict work stays far under countdown budget
 {

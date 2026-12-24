@@ -2418,6 +2418,51 @@ def is_ocr_fragment_name(name, has_race=False):
         bool(re.fullmatch(r"[a-z]{3}", strip_clan(name or "")))
 
 
+OCR_CHROME_MISREADS = {"teerex", "terex", "terann", "protossx",
+                       "randorn", "ernpty"}
+
+
+def is_ocr_chrome_fuzzy(name, has_race=False):
+    """Race/chrome misread as player ("teerex", Dec 23 23:43)."""
+    if has_race or "<" in str(name or ""):
+        return False
+    bare = strip_clan(name or "")
+    if not re.fullmatch(r"[a-z]{4,}", bare):
+        return False
+    if bare in OCR_CHROME_MISREADS:
+        return True
+    return any(abs(len(w) - len(bare)) <= 2 and
+               _edit_distance(bare, w) <= 2
+               for w in ("terran", "protoss", "random", "empty",
+                         "waiting", "pending", "computer",
+                         "observer"))
+
+
+def _ocr_name_quality(name, self_name=""):
+    if self_name and ocr_name_matches(name, self_name):
+        return 100
+    q = len(strip_clan(name))
+    if "<" in str(name):
+        q += 5
+    if any(c.isupper() for c in strip_clan(name)):
+        q += 3
+    if is_ocr_fragment_name(name):
+        q -= 20
+    if is_ocr_chrome_fuzzy(name):
+        q -= 30
+    return q
+
+
+def trim_names_to_cap(names, cap, self_name=""):
+    if len(names) <= cap:
+        return list(names)
+    ranked = sorted(range(len(names)),
+                    key=lambda i: (-(_ocr_name_quality(names[i], self_name)
+                             - i * 2), i))
+    keep = sorted(ranked[:cap])
+    return [names[i] for i in keep]
+
+
 def _extract_ocr_teams(text):
     """Candidate names grouped by "Team N" header, in reading order.
 
@@ -2523,7 +2568,9 @@ def _extract_ocr_teams(text):
     for g in groups:
         if any(len(strip_clan(n)) >= 5 for n in g):
             g = [n for n in g if not is_ocr_fragment_name(
-                n, race_seen.get(_ocr_name_key(n), False))]
+                n, race_seen.get(_ocr_name_key(n), False))
+                and not is_ocr_chrome_fuzzy(
+                    n, race_seen.get(_ocr_name_key(n), False))]
         if g:
             out.append(g)
     return out
@@ -2547,19 +2594,24 @@ def extract_teams_from_ocr(text):
     return None
 
 
-def names_from_box_text(text):
-    """One team box's OCR text -> names in slot (lane) order."""
-    return [name for group in _extract_ocr_teams(text)
-            for name in group][:6]
+def names_from_box_text(text, self_name=""):
+    """One team box's OCR text -> names in slot order, capped by
+    slot occupancy (3 - EMPTY - A.I.)."""
+    names = [name for group in _extract_ocr_teams(text)
+             for name in group]
+    occ = box_occupancy_from_texts([text, ""])[0]
+    cap = occ["expected"] if occ["empty"] or occ["ai"] else 3
+    return trim_names_to_cap(names, cap, self_name)
 
 
-def teams_from_box_texts(texts):
+def teams_from_box_texts(texts, self_name=""):
     """[team1_box_text, team2_box_text] -> [team1_names, team2_names].
     Box identity is the team assignment, re-derived every read —
     players (and you) can switch teams; nothing cached by name."""
     texts = list(texts or [])
-    return [names_from_box_text(texts[0] if len(texts) > 0 else ""),
-            names_from_box_text(texts[1] if len(texts) > 1 else "")]
+    return [names_from_box_text(texts[0] if texts else "", self_name),
+            names_from_box_text(texts[1] if len(texts) > 1 else "",
+                                self_name)]
 
 
 def box_occupancy_from_texts(texts):
@@ -2573,9 +2625,14 @@ def box_occupancy_from_texts(texts):
         # Count EMPTY labels as tokens: OCR merges slot rows
         # ("Jonas(Host) <CO19> EMPTY EMPTY" is 2 empty slots).
         empty = len(re.findall(r"\bempty\b", text, re.I))
-        ai = sum(1 for raw_line in text.splitlines()
-                 if re.search(r"\b(a\.?i\.?|computer)\b",
-                              raw_line.strip(), re.I))
+        ai = 0
+        prev_ai = False
+        for raw_line in text.splitlines():
+            is_ai = bool(re.search(r"\b(a\.?i\.?|computer)\b",
+                                   raw_line.strip(), re.I))
+            if is_ai and not prev_ai:
+                ai += 1  # "Elite A.I."/"Computer" = one slot
+            prev_ai = is_ai
         empty = min(empty, 3)
         ai = min(ai, 3 - empty)
         out.append({"empty": empty, "ai": ai,
@@ -2879,8 +2936,18 @@ def slots_from_box_text(text):
     has_long = any(sl["state"] == "player" and
                    len(strip_clan(sl["name"])) >= 5 for sl in slots)
     kept = [sl for sl in slots if not (
-        has_long and sl["state"] == "player" and
-        is_ocr_fragment_name(sl["name"], bool(sl["race"])) )][:3]
+        sl["state"] == "player" and
+        (is_ocr_chrome_fuzzy(sl["name"], bool(sl["race"])) or
+         (has_long and is_ocr_fragment_name(
+             sl["name"], bool(sl["race"]))))) ]
+    non_player = sum(1 for sl in kept
+                     if sl["state"] in ("empty", "ai"))
+    max_players = max(0, 3 - min(3, non_player))
+    keep_names = set(trim_names_to_cap(
+        [sl["name"] for sl in kept if sl["state"] == "player"],
+        max_players))
+    kept = [sl for sl in kept if sl["state"] != "player"
+            or sl["name"] in keep_names][:3]
     while len(kept) < 3:
         kept.append({"name": None, "state": "unknown",
                      "race": None})
@@ -3013,6 +3080,13 @@ def watch_roster_decision(prev_key, groups, self_name, box_teams=False,
         def has_self_b(block):
             return bool(self_key) and any(
                 ocr_name_matches(n, self_name) for n in block)
+        for i in range(2):
+            cap = occupancy[i]["expected"] if occupancy and \
+                occupancy[i] else 3
+            if len(blocks[i]) > cap:
+                blocks[i] = trim_names_to_cap(blocks[i], cap,
+                                              self_name)
+        names = [n for b in blocks for n in b][:12]
         if any(len(b) > 3 for b in blocks):
             return {"action": "unusable", "reason": "oversized",
                     "key": None, "teams": None, "names": names}
