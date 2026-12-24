@@ -46,6 +46,7 @@ LOBBY_POLL_SECONDS = 2         # sc2arcade open-lobbies poll interval
 LOBBY_POLL_MAX_SECONDS = 10    # backoff cap when the feed errors
 LOOKUP_WORKERS = 4             # parallel player lookups
 EARLY_GAS_SAMPLE = 15          # recent games sampled for gas timing
+HABIT_CACHE_TTL = 7 * 24 * 3600  # leave/early-gas habits, seconds
 EARLY_GAS_WINDOW_SECONDS = 60
 EARLY_GAS_MIN_GAMES = 2        # flag only if >1 sampled game
 LEAVE_RISK_MIN_RATE = 10       # % of games left (ds-rating profile)
@@ -644,6 +645,14 @@ def parse_profile_html(page_html):
     return info
 
 
+def habit_cache_fresh(entry, now=None):
+    if now is None:
+        now = time.time()
+    return bool(entry and entry.get("_habit_ts") and
+                now - entry["_habit_ts"] < HABIT_CACHE_TTL and
+                entry.get("early_gas_sampled_games") is not None)
+
+
 def merge_enrichment(result, profile, games, gas_stats=None):
     """Merge profile/games-page data into a fast (search-only) result.
 
@@ -821,7 +830,18 @@ class Scout:
         # sample that doesn't already flag stays unknown and is NOT
         # cached as a negative — next lobby retries.
         gas_stats, gas_complete = None, False
-        if games_html:
+        cached_habit = self.cache.get("players", {}).get(
+            strip_clan(result.get("query", "")).lower())
+        if habit_cache_fresh(cached_habit) and \
+                str(cached_habit.get("id")) == str(result.get("id")):
+            # Habits change over days: reuse, skip game-log fetches.
+            gas_stats = {
+                "early_double_gas_games":
+                    cached_habit["early_double_gas_games"],
+                "early_gas_sampled_games":
+                    cached_habit["early_gas_sampled_games"]}
+            gas_complete = True
+        elif games_html:
             game_ids = parse_game_ids_html(games_html)
 
             def fetch_game(gid):
@@ -842,6 +862,12 @@ class Scout:
                 gas_stats = stats
         merged = merge_enrichment(result, profile, games, gas_stats)
         merged["_ts"] = time.time()
+        if gas_complete:
+            merged["_habit_ts"] = (
+                cached_habit["_habit_ts"]
+                if habit_cache_fresh(cached_habit) and
+                str(cached_habit.get("id")) == str(result.get("id"))
+                else merged["_ts"])
         # Cache only a complete enrichment (see web enrich()).
         if profile and games_html and (gas_complete or (
                 gas_stats and gas_stats["early_double_gas_games"]

@@ -490,4 +490,39 @@ assert.deepStrictEqual(app.extractNamesFromOcr(
   assert.strictEqual(cc2.corrections, 0);
 }
 
-console.log("web offline tests: ALL PASS");
+// --- performance guards: fast path never awaits enrichment;
+// pure roster/verdict work stays far under countdown budget
+{
+  let inFlight = 0, maxInFlight = 0;
+  return app.mapWithConcurrency(
+    Array.from({ length: 15 }, (_, i) => i),
+    app.EARLY_GAS_CONCURRENCY, async (i) => {
+      inFlight++; maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((r) => setTimeout(r, 1));
+      inFlight--; return i * 2;
+    }).then((out) => {
+      assert.ok(maxInFlight <= app.EARLY_GAS_CONCURRENCY);
+      assert.strictEqual(out[14], 28);
+      assert.ok(app.habitCacheFresh(
+        { _habit_ts: Date.now() / 1000,
+          early_gas_sampled_games: 15 }));
+      assert.ok(!app.habitCacheFresh(
+        { _habit_ts: Date.now() / 1000 - app.HABIT_CACHE_TTL - 1,
+          early_gas_sampled_games: 15 }));
+      const texts = [
+        "TFinch(Host) Random\nOlivrKlozoff Terran\nalm Terran",
+        "Jonas Protoss\nDwilark Random\nEMPTY"];
+      const t0 = Date.now();
+      for (let i = 0; i < 2000; i++) {
+        const d = app.watchRosterDecision(null,
+          app.teamsFromBoxTexts(texts), "jonas", true,
+          app.boxOccupancyFromTexts(texts),
+          app.slotsFromBoxTexts(texts));
+        app.guardWatchDecision(app.createWatchGuard(), d);
+      }
+      const perOpMs = (Date.now() - t0) / 2000;
+      assert.ok(perOpMs < 5,
+        `decision+guard ${perOpMs}ms/op exceeds 5ms budget`);
+      console.log("web offline tests: ALL PASS");
+    });
+}

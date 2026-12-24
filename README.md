@@ -241,6 +241,17 @@ too-few-games rows stay gray.
   pass. Periodic forced re-OCR (30s; 5s while a weaker read awaits
   confirmation) runs regardless of pixel signatures.
 
+- **Speed**: the fast verdict renders from search results before
+  enrichment starts; profile/games/early-gas sampling runs in the
+  background with bounded concurrency (4 game-log fetches in
+  flight, ds-rating request spacing respected) and never blocks
+  the verdict. Leave/early-gas habits cache for 7 days locally
+  (ratings 12h), so repeat opponents skip game-log sampling.
+  Pure roster decision+guard+verdict work measures well under
+  1ms; OCR pass duration shows in 🐛 OCR debug. The shared edge
+  cache Worker lives in `worker/` (public ds-rating data only;
+  see `worker/README.md` for deploy).
+
 ## Run it (Windows)
 
 1. Install Python 3.9+ from https://www.python.org/downloads/

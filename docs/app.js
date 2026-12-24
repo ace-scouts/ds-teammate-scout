@@ -27,7 +27,10 @@ const LOBBY_POLL_SECONDS = 2;
 const LOBBY_POLL_MAX_SECONDS = 10;  // backoff cap when the feed errors
 const HISTORY_MAX_PLAYERS = 2000;
 const RECENT_WIN_SAMPLE = 20;
-const EARLY_GAS_SAMPLE = 15;        // recent games sampled for gas timing
+const EARLY_GAS_SAMPLE = 15;
+const EARLY_GAS_CONCURRENCY = 4;    // game-log fetches in flight max
+const HABIT_CACHE_TTL = 7 * 24 * 3600; // leave/early-gas habits:
+                                    // days, not hours (seconds)        // recent games sampled for gas timing
 const EARLY_GAS_WINDOW_SECONDS = 60;
 const EARLY_GAS_MIN_GAMES = 2;      // flag only if >1 sampled game
 const LEAVE_RISK_MIN_RATE = 10;     // % of games left (ds-rating profile)
@@ -469,6 +472,26 @@ function parseGameLogEarlyGas(pageHtml, playerId, playerName) {
     }
   }
   return identified ? earlyGas : null;
+}
+async function mapWithConcurrency(items, limit, fn) {
+  // Bounded fan-out: enrichment must never flood ds-rating or
+  // compete with the fast verdict path.
+  const out = new Array(items.length);
+  let next = 0;
+  async function worker() {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await fn(items[i], i);
+    }
+  }
+  await Promise.all(Array.from(
+    { length: Math.min(limit, items.length) }, worker));
+  return out;
+}
+function habitCacheFresh(entry, nowSec = Date.now() / 1000) {
+  return Boolean(entry && entry._habit_ts &&
+    nowSec - entry._habit_ts < HABIT_CACHE_TTL &&
+    entry.early_gas_sampled_games !== undefined);
 }
 function earlyDoubleGasStats(perGameCounts) {
   // perGameCounts: early-gas count per sampled game, null = game
@@ -2493,15 +2516,26 @@ if (typeof document !== "undefined") {
     // cached as a negative — next lobby retries.
     let gasStats = null;
     let gasComplete = false;
-    if (gamesHtml) {
+    const cachedHabit = cache.players[
+      stripClan(result.query || "").toLowerCase()];
+    if (habitCacheFresh(cachedHabit) &&
+        String(cachedHabit.id) === String(result.id)) {
+      // Habits change over days: reuse, skip 15 game-log fetches.
+      gasStats = {
+        early_double_gas_games: cachedHabit.early_double_gas_games,
+        early_gas_sampled_games: cachedHabit.early_gas_sampled_games,
+      };
+      gasComplete = true;
+    } else if (gamesHtml) {
       const gameIds = parseGameIdsHtml(gamesHtml);
-      const counts = await Promise.all(gameIds.map(async (gid) => {
+      const counts = await mapWithConcurrency(
+        gameIds, EARLY_GAS_CONCURRENCY, async (gid) => {
         const html = await fetchHtml(`https://ds-rating.com/game/${gid}`);
         if (!html) return { failed: true, count: null };
         return { failed: false,
                  count: parseGameLogEarlyGas(html, result.id,
                                              result.name) };
-      }));
+      });
       const stats = earlyDoubleGasStats(counts.map((c) => c.count));
       const incomplete = counts.some(
         (c) => c.failed || c.count === null);
@@ -2513,6 +2547,11 @@ if (typeof document !== "undefined") {
     }
     const merged = mergeEnrichment(result, profile, games, gasStats);
     merged._ts = Date.now() / 1000;
+    if (gasComplete) {
+      merged._habit_ts = (cachedHabit && habitCacheFresh(cachedHabit) &&
+        String(cachedHabit.id) === String(result.id))
+        ? cachedHabit._habit_ts : merged._ts;
+    }
     // Cache only a complete enrichment. A failed profile/games
     // fetch or an incomplete gas sample is unknown, not a
     // negative fact — leaving it uncached lets the next lobby
@@ -3877,6 +3916,7 @@ if (typeof document !== "undefined") {
       const regions = normalizeOcrRegions(config.ocr_regions);
       els.ocrDebugOut.textContent =
         `boxes: ${JSON.stringify(regions)}\n` +
+        `ocr pass: ${w.lastOcrMs ?? "?"}ms\n` +
         `decision: ${decision.action}` +
         `${decision.reason ? " (" + decision.reason + ")" : ""}\n` +
         (slotTeams ? `slots: ${JSON.stringify(slotTeams)}\n` : "") +
@@ -4052,6 +4092,7 @@ if (typeof document !== "undefined") {
       forced || changed[i] || w.boxTexts[i] === null ||
       w.boxTexts[i] === undefined);
     w.ocrBusy = true;
+    w.ocrStartedAt = Date.now();
     console.debug("[screen-watch] OCR boxes",
                   toOcr.map((b) => b ? "ocr" : "cached").join("/"),
                   forced ? "(forced re-check)" : "(frame changed)");
@@ -4068,6 +4109,7 @@ if (typeof document !== "undefined") {
       w.boxTexts = texts;
       w.lastSignatures = signatures;
       w.lastOcrAt = Date.now();
+      w.lastOcrMs = w.lastOcrAt - (w.ocrStartedAt || w.lastOcrAt);
       w.ocrErrors = 0;
       applyWatchOcrText(w, texts, Boolean(regions));
     }).catch((e) => {
@@ -4677,7 +4719,8 @@ if (typeof module !== "undefined" && module.exports) {
     ocrNameMatches, slotsFromBoxText, slotsFromBoxTexts,
     teamsFromSlots, slotTransition, lobbyFingerprint,
     recordHopHistory, HOP_HISTORY_CAP, HOP_HISTORY_EXPIRE_MS,
-    crossCheckFeedNames,
+    crossCheckFeedNames, mapWithConcurrency, habitCacheFresh,
+    EARLY_GAS_CONCURRENCY, HABIT_CACHE_TTL,
     DEFAULT_OCR_REGIONS, normalizeOcrRegion, ocrRegionPixels,
     ocrRegionFromDrag, ocrRegionEquals, ocrRegionLabel,
     normalizeOcrRegions, ocrRegionsEqual, ocrRegionsLabel,

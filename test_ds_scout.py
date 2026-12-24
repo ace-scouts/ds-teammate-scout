@@ -1598,6 +1598,26 @@ assert ds.cross_check_feed_names(
     [["Jona5"], ["Someone"]],
     [["Jonas"], ["Other"]])["corrections"] == 0
 
+# performance guard: decision+guard far under countdown budget
+import time as _time
+_texts = ["TFinch(Host) Random\nOlivrKlozoff Terran\nalm Terran",
+          "Jonas Protoss\nDwilark Random\nEMPTY"]
+_t0 = _time.time()
+for _i in range(1000):
+    _d = ds.watch_roster_decision(
+        None, ds.teams_from_box_texts(_texts), "jonas",
+        box_teams=True,
+        occupancy=ds.box_occupancy_from_texts(_texts),
+        slot_teams=ds.slots_from_box_texts(_texts))
+    ds.guard_watch_decision(ds.create_watch_guard(), _d)
+_per_op_ms = (_time.time() - _t0) / 1000 * 1000
+assert _per_op_ms < 5, f"decision+guard {_per_op_ms}ms/op > 5ms"
+assert ds.habit_cache_fresh(
+    {"_habit_ts": _time.time(), "early_gas_sampled_games": 15})
+assert not ds.habit_cache_fresh(
+    {"_habit_ts": _time.time() - ds.HABIT_CACHE_TTL - 1,
+     "early_gas_sampled_games": 15})
+
 print("offline tests: ALL PASS")
 print("sample verdict:", v)
 print("OCR names:", names)
