@@ -1488,8 +1488,7 @@ leave_read = ds.watch_roster_decision(
 assert leave_read["action"] == "apply", leave_read
 # cumulative: partial read counted once, EMPTY makes it complete,
 # two more identical reads accept the removal
-assert ds.guard_watch_decision(guard3, leave_read)["action"] == "hold"
-accepted = ds.guard_watch_decision(guard3, leave_read)
+accepted = ds.guard_watch_decision(guard3, leave_read)  # confirms once
 assert accepted["action"] == "apply" and len(accepted["names"]) == 5
 # partial with no established roster: applies immediately (speed,
 # Josh Dec 23 23:41; confirmation only for shrink/removal)
@@ -1737,6 +1736,22 @@ assert not ds.is_ocr_chrome_fuzzy("Dreadzy")
 assert ds.trim_names_to_cap(
     ["teerex", "Jonas", "Skipper", "ExtraLong"], 2, "jonas") == \
     ["Jonas", "Skipper"]
+
+# --- per-slot OCR helpers (research recs 1-4, Dec 24 A/B)
+_slots = ds.slot_crop_regions(ds.DEFAULT_OCR_REGIONS[0])
+assert len(_slots) == 3 and _slots[0]["y"] < _slots[2]["y"]
+assert _slots[0]["x"] + _slots[0]["w"] < \
+    ds.DEFAULT_OCR_REGIONS[0]["x"] + ds.DEFAULT_OCR_REGIONS[0]["w"] * 0.75
+assert "--psm 7" in ds.OCR_SLOT_CONFIG
+assert "load_system_dawg=0" in ds.OCR_SLOT_CONFIG
+assert ds.ocr_text_from_data({
+    "text": ["Jonas(Host)", "yahoolian", "EMPTY"],
+    "conf": [87, 42, 96], "block_num": [1, 1, 1],
+    "par_num": [1, 1, 1], "line_num": [1, 1, 2]}) == \
+    "Jonas(Host)\nEMPTY"
+assert ds.ocr_upscale_factor(55) == 2
+assert ds.ocr_upscale_factor(110) == 1
+assert ds.WATCH_SHRINK_CONFIRM_READS == 2
 
 print("offline tests: ALL PASS")
 print("sample verdict:", v)

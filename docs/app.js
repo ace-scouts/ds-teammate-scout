@@ -875,7 +875,7 @@ const WATCH_SIGNATURE_W = 160;        // downscaled signature size
 const WATCH_SIGNATURE_H = 90;
 const WATCH_CHANGE_RATIO = 0.001;     // >0.1% of samples strongly
                                       // changed = worth an OCR
-const WATCH_SHRINK_CONFIRM_READS = 3; // identical weaker reads needed
+const WATCH_SHRINK_CONFIRM_READS = 2; // shrink confirms once (Dec 24) // identical weaker reads needed
                                       // before a roster may shrink /
                                       // lose an established name
 const WATCH_PENDING_FORCE_OCR_MS = 2000; // re-OCR cadence while a
@@ -988,6 +988,80 @@ function ocrRegionsLabel(regions) {
                      `top ${pct(r.y)}–${pct(r.y + r.h)}`;
   return `OCR boxes: ${kind} — Team 1 ${one(rs[0])}; ` +
          `Team 2 ${one(rs[1])} of the frame`;
+}
+/* Per-slot OCR (research recs 1-4, Dec 24 2026; A/B on Josh's
+ * 4K lobby shot + 1080p simulation): OCR each slot's name line
+ * alone, PSM 7, dictionary DAWGs off, words gated at confidence
+ * >=60. A/B: old box PSM11 missed Jonas entirely; per-slot raw
+ * read Jonas(Host) 87 + EMPTY 94-96 at 4K. At 1080p raw name
+ * confidence fell to 13; upscale-to-~110px + border restored 90.
+ * Invert/grayscale HURT (EMPTY reads broke, name conf 8) — not
+ * used despite the research prior; color upscale+border won.
+ * Race dropdown excluded: including it collapsed name conf to 0.
+ * Clan second line excluded; bare name is the lookup key. */
+const OCR_WORD_MIN_CONFIDENCE = 60;
+const OCR_SLOT_PSM = "7";
+const OCR_FULL_PSM = "11";
+const OCR_DAWG_CONFIG = { load_system_dawg: "0",
+                          load_freq_dawg: "0" };
+function slotCropRegions(boxRegion) {
+  // 3 name-line crops inside one team box, frame fractions.
+  // Geometry from the 4K shot: header ~17% of box height, slot
+  // bands 27.5% each, name line upper 62% of a band (EMPTY sits
+  // mid-band and still reads), name column 9%-72% of box width
+  // (portrait left, race dropdown right both excluded).
+  const r = normalizeOcrRegion(boxRegion);
+  if (!r) return null;
+  return [0, 1, 2].map((slot) => ({
+    x: r.x + r.w * 0.09,
+    y: r.y + r.h * (0.17 + slot * 0.275),
+    w: r.w * 0.63,
+    h: r.h * 0.275 * 0.62,
+  }));
+}
+function ocrWordsFromData(data) {
+  // Flatten tesseract.js blocks output to confident words only.
+  const words = [];
+  for (const block of (data && data.blocks) || []) {
+    for (const para of block.paragraphs || []) {
+      for (const line of para.lines || []) {
+        for (const word of line.words || []) {
+          if (word && word.text &&
+              Number(word.confidence) >= OCR_WORD_MIN_CONFIDENCE) {
+            words.push({ text: word.text,
+                         confidence: Number(word.confidence),
+                         bbox: word.bbox || null });
+          }
+        }
+      }
+    }
+  }
+  return words;
+}
+function ocrTextFromData(data) {
+  // Confident words, line structure preserved when blocks exist;
+  // plain text fallback for engines without blocks output.
+  if (data && Array.isArray(data.blocks) && data.blocks.length) {
+    const lines = [];
+    for (const block of data.blocks) {
+      for (const para of block.paragraphs || []) {
+        for (const line of para.lines || []) {
+          const kept = (line.words || []).filter((w) => w && w.text &&
+            Number(w.confidence) >= OCR_WORD_MIN_CONFIDENCE);
+          if (kept.length) lines.push(kept.map((w) => w.text).join(" "));
+        }
+      }
+    }
+    return lines.join("\n");
+  }
+  return (data && data.text) || "";
+}
+function ocrUpscaleFactor(height) {
+  // Upscale small name lines to ~110px tall (1080p A/B winner),
+  // never downscale, cap 3x.
+  const h = Number(height) || 0;
+  if (h <= 0 || h >= 100) return 1;
+  return Math.min(3, Math.ceil(110 / h));
 }
 function signaturesChanged(a, b) {
   // Per-box change detection: a = [sig,...] now, b = at last OCR.
@@ -3758,7 +3832,23 @@ if (typeof document !== "undefined") {
       document.head.append(script);
     });
   }
-  async function ocrCanvas(canvas, quiet = false) {
+  function preprocessOcrCanvas(canvas) {
+    // Upscale small crops + black border (A/B winner Dec 24;
+    // invert/grayscale broke EMPTY and name confidence).
+    const factor = ocrUpscaleFactor(canvas.height);
+    const border = 10;
+    const out = document.createElement("canvas");
+    out.width = canvas.width * factor + border * 2;
+    out.height = canvas.height * factor + border * 2;
+    const ctx = out.getContext("2d");
+    ctx.fillStyle = "#000";
+    ctx.fillRect(0, 0, out.width, out.height);
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(canvas, border, border,
+                  canvas.width * factor, canvas.height * factor);
+    return out;
+  }
+  async function ocrCanvas(canvas, quiet = false, psm = OCR_FULL_PSM) {
     console.debug("[screen-scan] OCR start",
                   `${canvas.width}x${canvas.height}`);
     const Tesseract = await loadTesseract();
@@ -3773,18 +3863,32 @@ if (typeof document !== "undefined") {
     };
     if (!tesseractWorkerPromise) {
       tesseractWorkerPromise = (async () => {
-        const worker = await Tesseract.createWorker("eng", 1, { logger });
-        // Sparse-text mode: lobby UI text is scattered, not a document.
-        await worker.setParameters({ tessedit_pageseg_mode: "11" });
+        // Dictionary DAWGs off at init (init-only params):
+        // usernames aren't dictionary words; DAWG pull invented
+        // yahoolian/teerex-shaped names.
+        const worker = await Tesseract.createWorker(
+          "eng", 1, { logger }, OCR_DAWG_CONFIG);
         return worker;
       })().catch((e) => { tesseractWorkerPromise = null; throw e; });
     }
     const worker = await tesseractWorkerPromise;
-    const { data } = await worker.recognize(canvas);
-    const text = (data && data.text) || "";
+    await worker.setParameters({ tessedit_pageseg_mode: psm });
+    const { data } = await worker.recognize(
+      preprocessOcrCanvas(canvas), {}, { blocks: true });
+    const text = ocrTextFromData(data);
     console.debug("[screen-scan] OCR done,",
                   `${text.length} chars of text`);
     return text;
+  }
+  async function ocrBoxSlots(frameCanvas, boxRegion, quiet = true) {
+    // Per-slot name-line OCR (PSM 7): a slot crop cannot invent a
+    // 4th player or merge rows. Returns box text, one slot/line.
+    const lines = [];
+    for (const slotRegion of slotCropRegions(boxRegion) || []) {
+      const crop = cropCanvasToRegion(frameCanvas, slotRegion);
+      lines.push(await ocrCanvas(crop, quiet, OCR_SLOT_PSM));
+    }
+    return lines.join("\n");
   }
   function applyOcrText(text) {
     const names = extractNamesFromOcr(text);
@@ -3989,8 +4093,7 @@ if (typeof document !== "undefined") {
       if (regions) {
         const texts = [];
         for (const region of regions) {
-          texts.push(await ocrCanvas(
-            cropCanvasToRegion(canvas, region)));
+          texts.push(await ocrBoxSlots(canvas, region, false));
         }
         applyOcrBoxTexts(texts);
       } else {
@@ -4269,8 +4372,13 @@ if (typeof document !== "undefined") {
       const texts = [...w.boxTexts];
       for (let i = 0; i < boxRegions.length; i++) {
         if (!toOcr[i]) continue;
-        const canvas = grabFrameCanvas(w.video, boxRegions[i]);
-        texts[i] = await ocrCanvas(canvas, true);
+        if (boxRegions[i]) {
+          const frame = grabFrameCanvas(w.video, null);
+          texts[i] = await ocrBoxSlots(frame, boxRegions[i], true);
+        } else {
+          texts[i] = await ocrCanvas(
+            grabFrameCanvas(w.video, null), true);
+        }
       }
       return texts;
     })().then((texts) => {
@@ -4893,7 +5001,9 @@ if (typeof module !== "undefined" && module.exports) {
     DEFAULT_OCR_REGIONS, normalizeOcrRegion, ocrRegionPixels,
     ocrRegionFromDrag, ocrRegionEquals, ocrRegionLabel,
     normalizeOcrRegions, ocrRegionsEqual, ocrRegionsLabel,
-    signaturesChanged, namesFromBoxText, teamsFromBoxTexts, AUTO_PROXIES,
+    signaturesChanged, slotCropRegions, ocrWordsFromData,
+    ocrTextFromData, ocrUpscaleFactor, OCR_WORD_MIN_CONFIDENCE,
+    OCR_SLOT_PSM, OCR_DAWG_CONFIG, namesFromBoxText, teamsFromBoxTexts, AUTO_PROXIES,
     boxOccupancyFromTexts,
     feedShouldYieldToWatch, GameStartDetector,
     GAME_START_FEED_GONE_MS, GAME_START_WATCH_GONE_MS,

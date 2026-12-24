@@ -364,11 +364,8 @@ assert.deepStrictEqual(app.extractNamesFromOcr(
     [{ empty: 1, ai: 0, expected: 2 },
      { empty: 0, ai: 0, expected: 3 }], full3.key);
   assert.strictEqual(leaveRead.action, "apply");
-  // confirmation counts reads of the same roster cumulatively:
-  // the partial read already counted once, EMPTY appearing makes
-  // it complete, two more identical reads accept the removal
-  assert.strictEqual(
-    app.guardWatchDecision(guard3, leaveRead).action, "hold");
+  // shrink confirms once (Dec 24): partial counted once, EMPTY
+  // appearing completes it and the removal accepts
   const accepted = app.guardWatchDecision(guard3, leaveRead);
   assert.strictEqual(accepted.action, "apply");
   assert.strictEqual(accepted.names.length, 5);
@@ -638,6 +635,32 @@ assert.deepStrictEqual(app.extractNamesFromOcr(
   assert.deepStrictEqual(
     app.trimNamesToCap(["teerex", "Jonas", "Skipper", "ExtraLong"],
       2, "jonas"), ["Jonas", "Skipper"]);
+}
+
+
+// --- per-slot OCR helpers (research recs 1-4, Dec 24 A/B)
+{
+  const slots = app.slotCropRegions(app.DEFAULT_OCR_REGIONS[0]);
+  assert.strictEqual(slots.length, 3);
+  assert.ok(slots[0].y < slots[1].y && slots[1].y < slots[2].y);
+  // name column excludes portrait (left) and race dropdown (right)
+  assert.ok(slots[0].x > app.DEFAULT_OCR_REGIONS[0].x);
+  assert.ok(slots[0].x + slots[0].w <
+            app.DEFAULT_OCR_REGIONS[0].x +
+            app.DEFAULT_OCR_REGIONS[0].w * 0.75);
+  assert.strictEqual(app.OCR_SLOT_PSM, "7");
+  assert.strictEqual(app.OCR_DAWG_CONFIG.load_system_dawg, "0");
+  const data = { blocks: [{ paragraphs: [{ lines: [
+    { words: [{ text: "Jonas(Host)", confidence: 87 },
+              { text: "yahoolian", confidence: 42 }] },
+    { words: [{ text: "EMPTY", confidence: 96 }] }] }] }] };
+  assert.deepStrictEqual(
+    app.ocrWordsFromData(data).map((w) => w.text),
+    ["Jonas(Host)", "EMPTY"]);
+  assert.strictEqual(app.ocrTextFromData(data), "Jonas(Host)\nEMPTY");
+  assert.strictEqual(app.ocrUpscaleFactor(55), 2);   // 1080p slot
+  assert.strictEqual(app.ocrUpscaleFactor(110), 1);  // 4K slot
+  assert.strictEqual(app.WATCH_SHRINK_CONFIRM_READS, 2);
 }
 
 

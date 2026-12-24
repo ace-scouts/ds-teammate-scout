@@ -2763,6 +2763,49 @@ def signatures_changed(a, b):
     return [frame_changed(sig, b[i]) for i, sig in enumerate(a)]
 
 
+OCR_WORD_MIN_CONFIDENCE = 60
+OCR_SLOT_CONFIG = ("--psm 7 -c load_system_dawg=0 "
+                   "-c load_freq_dawg=0")
+OCR_FULL_CONFIG = ("--psm 11 -c load_system_dawg=0 "
+                   "-c load_freq_dawg=0")
+
+
+def slot_crop_regions(box_region):
+    """3 name-line crops inside one team box (frame fractions).
+    Mirrors slotCropRegions in docs/app.js; A/B Dec 24 2026."""
+    r = normalize_ocr_region(box_region)
+    if not r:
+        return None
+    return [{"x": r["x"] + r["w"] * 0.09,
+             "y": r["y"] + r["h"] * (0.17 + slot * 0.275),
+             "w": r["w"] * 0.63,
+             "h": r["h"] * 0.275 * 0.62} for slot in range(3)]
+
+
+def ocr_upscale_factor(height):
+    """Upscale small name lines to ~110px, cap 3x, never down."""
+    h = int(height or 0)
+    if h <= 0 or h >= 100:
+        return 1
+    return min(3, -(-110 // h))
+
+
+def ocr_text_from_data(data):
+    """pytesseract image_to_data dict -> confident words by line."""
+    lines = {}
+    for i, text in enumerate(data.get("text") or []):
+        try:
+            conf = float(data["conf"][i])
+        except (KeyError, IndexError, TypeError, ValueError):
+            continue
+        if text and conf >= OCR_WORD_MIN_CONFIDENCE:
+            key = (data.get("block_num", [0] * 999)[i],
+                   data.get("par_num", [0] * 999)[i],
+                   data.get("line_num", [0] * 999)[i])
+            lines.setdefault(key, []).append(text)
+    return "\n".join(" ".join(v) for v in lines.values())
+
+
 def crop_image_to_region(img, region):
     """Crop a Pillow image to the OCR box (full frame if region is
     None/invalid). This cropped image is the ONLY OCR/signature
@@ -2773,11 +2816,33 @@ def crop_image_to_region(img, region):
     return img.crop(box)
 
 
-def ocr_image(img):
-    """OCR one Pillow image. Sparse-text mode: lobby UI text is
-    scattered, not a document (matches the web version's PSM 11)."""
+def preprocess_ocr_image(img):
+    """Upscale + black border (A/B winner Dec 24; invert/grayscale
+    broke EMPTY reads and name confidence)."""
+    from PIL import Image, ImageOps
+    factor = ocr_upscale_factor(img.height)
+    out = img
+    if factor > 1:
+        out = out.resize((out.width * factor, out.height * factor),
+                         Image.LANCZOS)
+    return ImageOps.expand(out, border=10, fill=(0, 0, 0)
+                           if out.mode == "RGB" else 0)
+
+
+def ocr_image(img, config=OCR_FULL_CONFIG):
+    """OCR one Pillow image, confident words only (>=60)."""
     import pytesseract         # optional dep
-    return pytesseract.image_to_string(img, config="--psm 11")
+    data = pytesseract.image_to_data(
+        preprocess_ocr_image(img), config=config,
+        output_type=pytesseract.Output.DICT)
+    return ocr_text_from_data(data)
+
+
+def ocr_box_slots(img, box_region):
+    """Per-slot name-line OCR (PSM 7, DAWGs off): one slot/line."""
+    return "\n".join(
+        ocr_image(crop_image_to_region(img, slot), OCR_SLOT_CONFIG)
+        for slot in slot_crop_regions(box_region) or [])
 
 
 def grab_screen_image():
@@ -2804,7 +2869,7 @@ def ocr_screen(regions=_OCR_REGION_UNSET):
     boxes = normalize_ocr_regions(regions)
     if boxes is None:
         return [ocr_image(img)]
-    return [ocr_image(crop_image_to_region(img, box)) for box in boxes]
+    return [ocr_box_slots(img, box) for box in boxes]
 
 
 # ------------------------------------------------------ screen watch
@@ -2818,7 +2883,7 @@ WATCH_FORCE_OCR_SECONDS = 30        # re-OCR anyway this often
 WATCH_SIGNATURE_W = 160
 WATCH_SIGNATURE_H = 90
 WATCH_CHANGE_RATIO = 0.001          # >0.1% samples strongly changed
-WATCH_SHRINK_CONFIRM_READS = 3      # identical weaker reads needed
+WATCH_SHRINK_CONFIRM_READS = 2  # shrink confirms once (Dec 24)      # identical weaker reads needed
                                     # before a roster may shrink /
                                     # lose an established name
 WATCH_PENDING_FORCE_OCR_SECONDS = 2  # re-OCR cadence while a weaker
@@ -4397,7 +4462,9 @@ def main():
                     texts = list(box_texts)
                     for i, crop in enumerate(crops):
                         if forced or changed[i] or texts[i] is None:
-                            texts[i] = ocr_image(crop)
+                            texts[i] = (ocr_box_slots(img, boxes[i])
+                                        if boxes[i] else
+                                        ocr_image(crop))
                     box_texts = texts
                     last_signatures = signatures
                     last_ocr_at = time.time()
