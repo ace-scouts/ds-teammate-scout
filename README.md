@@ -261,20 +261,27 @@ click plus the picker. **📷 Scan my screen** reads a single frame
 instead; pasting or dropping a lobby screenshot onto the page does
 the same.
 
-**OCR bounding box (on by default, no setup):** watch/scan OCR and
-change detection only look inside a box over the lobby roster panel
-— menu tabs, the Settings panel, Premium Content, and the bottom
-buttons are outside it, so they can't be read as players. The
-default box (left 2%–70%, top 14%–70% of the frame) is a
-conservative estimate from lobby photos, pending calibration
-against a true full-screen capture; it covers the Team headers,
-names, and race dropdowns. If your window layout differs, click
-**🎯 Set OCR box** and drag a box around the roster on the preview
-(live while watching, one captured frame otherwise), or **↺ Reset
-OCR box** to return to the default. The box is saved as frame
-fractions, so resolution changes keep working. Full frame is
-available in the box panel but not recommended. Paste/drop
-screenshots are read whole, since they may already be cropped. OCR (Tesseract.js, loaded from CDN on first use only) runs
+**OCR bounding boxes — two, one per team (on by default, no
+setup):** watch/scan OCR and change detection only look inside two
+boxes, one over each team panel, and each box is read separately —
+which box a name is in decides its team, re-derived on every read,
+so players switching teams (host moves included) and you switching
+sides flip the readout correctly. Slot order in a box is lane
+order. Menu tabs, the Settings panel, Premium Content, and the
+bottom buttons are outside both boxes, so they can't be read as
+players; host-added A.I. slots are filtered and never counted as
+players. Defaults are calibrated from a real 3840×2160 full-screen
+lobby (Team 1: left 3.5%–54.5%, top 12%–36.2%; Team 2: left
+3.5%–54.5%, top 35%–59.2% — Settings starts at ~54.9%, just
+outside). If your layout differs, click **🎯 Set OCR boxes** and
+drag each box to move it (bottom-right corner resizes; live preview
+while watching, one captured frame otherwise), or **↺ Reset OCR
+boxes** to return to the defaults. Boxes save as frame fractions,
+so resolution changes keep working. Full frame is available in the
+panel but not recommended (team split then falls back to reading
+the Team headers). Paste/drop screenshots are read whole, since
+they may already be cropped. After an update, hard-refresh the
+page (Ctrl+Shift+R) so the new version loads. OCR (Tesseract.js, loaded from CDN on first use only) runs
 locally in your browser; frames are never uploaded, and sharing
 stops when you toggle watch off, use Chrome's stop-sharing bar, or
 close the tab. Watch uses some CPU while it's on. OCR misreads
@@ -354,12 +361,14 @@ for up to 10 minutes.
   the names up immediately when the team split is read; **👁 Watch my
   screen** keeps the share alive and re-reads on change (see Web
   version above).
-  Desktop watch/scan use the same OCR bounding box as the web
-  version (default left 2%–70%, top 14%–70%, on by default):
-  **🎯 Set OCR box** opens a screenshot preview to drag a custom box
-  (saved as frame fractions in `config.json` as `ocr_region`;
-  `null` = explicit full frame), **↺ Reset OCR box** restores the
-  default. Only inside the box is OCR'd or change-checked.
+  Desktop watch/scan use the same two team OCR boxes as the web
+  version (same calibrated defaults, on by default): **🎯 Set OCR
+  boxes** opens a screenshot preview to move/resize each box (saved
+  as frame fractions in `config.json` as `ocr_regions`; `null` =
+  explicit full frame), **↺ Reset OCR boxes** restores the
+  defaults. Only inside the boxes is OCR'd or change-checked, each
+  box separately, so team switches flip assignment on the next
+  read.
   Setup: `pip install Pillow pytesseract` and install the Tesseract binary
   from https://github.com/UB-Mannheim/tesseract/wiki (default install path
   is auto-detected by pytesseract only if it's on PATH — if not, add

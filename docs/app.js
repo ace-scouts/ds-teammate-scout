@@ -758,24 +758,24 @@ const WATCH_SIGNATURE_W = 160;        // downscaled signature size
 const WATCH_SIGNATURE_H = 90;
 const WATCH_CHANGE_RATIO = 0.001;     // >0.1% of samples strongly
                                       // changed = worth an OCR
-/* OCR bounding box: only the lobby roster panel is OCR'd, never the
- * whole frame — menu tabs (top), the Settings panel (right), Premium
- * Content, and the bottom buttons are name-shaped chrome that OCR
- * happily reads as players (live-tested Dec 22, 2026). The default
- * fractions are estimated from Josh's Dec 22 lobby photos. CAUTION:
- * those phone photos were not centered and crop the right side, so
- * panel edges measured in the photo overestimate width in a true
- * full frame — the Settings panel likely starts well left of where
- * it appears in the photo. The default is therefore deliberately
- * conservative/narrow: it covers the Team headers, names, and race
- * dropdowns, and stays safely left of Settings, below the top tabs,
- * and above the bottom buttons. It is a photo-derived estimate
- * pending calibration against a true full-screen capture; tweak
- * this ONE constant to recalibrate. Fractions, not pixels, so
- * resolution/window-size changes keep working.
- * null region = full frame (only when the user explicitly picks it).
- * Users can drag a custom box over a preview; it persists. */
-const DEFAULT_OCR_REGION = { x: 0.02, y: 0.14, w: 0.68, h: 0.56 };
+/* OCR bounding boxes: TWO boxes, one per team panel, OCR'd
+ * separately — box identity IS the team assignment, re-derived on
+ * every read (players can switch teams; the host controls lobby
+ * composition). Only the panels are OCR'd, never the whole frame:
+ * menu tabs, Settings (right), Premium Content, and bottom buttons
+ * are name-shaped chrome OCR reads as players (Dec 22, 2026).
+ * Defaults calibrated from Josh's exact 3840x2160 full-screen shot
+ * (Dec 23, 2026): Team 1 panel x 0.044-0.537, y 0.130-0.352;
+ * Team 2 x 0.044-0.537, y 0.360-0.582; Settings starts x 0.549.
+ * Defaults add a small margin; right edge 0.545 stays just left of
+ * Settings. Slot order inside a box = lane order. Fractions, not
+ * pixels. null regions = full frame (explicit user choice only,
+ * team split then falls back to reading Team headers). Drag-adjust
+ * persists. Tweak DEFAULT_OCR_REGIONS to recalibrate. */
+const DEFAULT_OCR_REGIONS = [
+  { x: 0.035, y: 0.120, w: 0.510, h: 0.242 },  // Team 1 panel
+  { x: 0.035, y: 0.350, w: 0.510, h: 0.242 },  // Team 2 panel
+];
 const OCR_REGION_MIN = 0.03; // smallest usable box edge (fraction)
 function normalizeOcrRegion(region) {
   // -> {x,y,w,h} fractions clamped inside the frame, or null for
@@ -833,10 +833,41 @@ function ocrRegionLabel(region) {
   if (!r) return "OCR box: full frame (menu/settings text can read " +
                  "as players — the default lobby box is safer)";
   const pct = (n) => `${Math.round(n * 100)}%`;
-  const kind = ocrRegionEquals(r, DEFAULT_OCR_REGION)
-    ? "default lobby box" : "custom box";
+  const kind = "custom box";
   return `OCR box: ${kind} — left ${pct(r.x)}–${pct(r.x + r.w)}, ` +
          `top ${pct(r.y)}–${pct(r.y + r.h)} of the frame`;
+}
+function normalizeOcrRegions(regions) {
+  // [team1, team2] boxes, or null = full frame / invalid.
+  if (!Array.isArray(regions) || regions.length !== 2) return null;
+  const out = regions.map(normalizeOcrRegion);
+  return out.every(Boolean) ? out : null;
+}
+function ocrRegionsEqual(a, b) {
+  const ra = normalizeOcrRegions(a);
+  const rb = normalizeOcrRegions(b);
+  if (!ra || !rb) return ra === rb;
+  return ra.every((r, i) => ocrRegionEquals(r, rb[i]));
+}
+function ocrRegionsLabel(regions) {
+  const rs = normalizeOcrRegions(regions);
+  if (!rs) return "OCR boxes: full frame (menu/settings text can " +
+                  "read as players — the default team boxes are safer)";
+  const kind = ocrRegionsEqual(rs, DEFAULT_OCR_REGIONS)
+    ? "default team boxes" : "custom team boxes";
+  const pct = (n) => `${Math.round(n * 100)}%`;
+  const one = (r) => `left ${pct(r.x)}–${pct(r.x + r.w)}, ` +
+                     `top ${pct(r.y)}–${pct(r.y + r.h)}`;
+  return `OCR boxes: ${kind} — Team 1 ${one(rs[0])}; ` +
+         `Team 2 ${one(rs[1])} of the frame`;
+}
+function signaturesChanged(a, b) {
+  // Per-box change detection: a = [sig,...] now, b = at last OCR.
+  // Any box changed (or shape mismatch) = re-OCR that box.
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
+    return (a || []).map(() => true);
+  }
+  return a.map((sig, i) => frameChanged(sig, b[i]));
 }
 function displayMediaConstraints() {
   return {
@@ -891,7 +922,7 @@ function orientOcrTeams(teams, selfName) {
   return self && inBlock(teams[1]) && !inBlock(teams[0])
     ? [teams[1], teams[0]] : teams;
 }
-function watchRosterDecision(prevKey, groups, selfName) {
+function watchRosterDecision(prevKey, groups, selfName, boxTeams = false) {
   // What one watch-mode OCR result should do. Pure: prevKey is the
   // key of the last applied roster (null if none), groups is
   // extractOcrGroups output, selfName the user's bare name.
@@ -907,6 +938,37 @@ function watchRosterDecision(prevKey, groups, selfName) {
   //                 (reason "oversized": a block over 3 names — a
   //                 Direct Strike team is 3, so that's chrome or a
   //                 missed split, never sliced down to fit)
+  // boxTeams: groups is exactly [team1BoxNames, team2BoxNames]
+  // from the two OCR boxes; an empty box is a real empty team and
+  // must not collapse away. Assignment is re-derived from box
+  // membership on EVERY read — a player switching teams (or Josh
+  // himself switching) flips teams/orientation on the next read;
+  // nothing is cached by name.
+  if (boxTeams) {
+    const blocks = [groups && groups[0] || [], groups && groups[1] || []];
+    const names = blocks.flat().slice(0, 12);
+    const self = String(selfName || "").toLowerCase();
+    const hasSelf = (block) => Boolean(self) && block.some(
+      (n) => stripClan(n).toLowerCase() === self);
+    if (blocks.some((b) => b.length > 3)) {
+      return { action: "unusable", reason: "oversized",
+               key: null, teams: null, names };
+    }
+    if (self && !blocks.some(hasSelf)) {
+      return { action: names.length ? "no-lobby" : "no-lobby",
+               reason: names.length ? "self-absent" : null,
+               key: null, teams: null, names };
+    }
+    if (names.length < 2) {
+      return { action: "no-lobby", reason: null,
+               key: null, teams: null, names };
+    }
+    const teams = orientOcrTeams(blocks, self);
+    const key = teams.map((block) => block.map(
+      (n) => stripClan(n).toLowerCase()).join(",")).join("|");
+    return { action: key === prevKey ? "unchanged" : "apply",
+             reason: null, key, teams, names };
+  }
   const clean = (groups || []).filter((g) => g && g.length);
   const names = clean.flat().slice(0, 12);
   const self = String(selfName || "").toLowerCase();
@@ -1066,6 +1128,9 @@ const OCR_STOPWORDS = new Set([
   // the panel edge, as read live Dec 22, 2026.
   "standard", "ndard", "units", "unit", "server", "servers", "eastern",
   "western", "central", "premium", "content", "pending", "more",
+  // Host-added A.I. slots are not players: never look them up or
+  // count them toward roster completeness / game-start detection.
+  "computer", "elite", "cheater", "difficulty", "add",
 ]);
 const OCR_RACE_WORDS = new Set(["terran", "zerg", "protoss", "random"]);
 function extractOcrGroups(text) {
@@ -1090,6 +1155,12 @@ function extractOcrGroups(text) {
   for (const rawLine of String(text || "").split(/\r?\n/)) {
     let line = rawLine.replace(/^[\s|[\]{}]+|[\s|[\]{}]+$/g, "");
     if (!line) continue;
+    // A.I. slot labels ("Computer", "Elite A.I.", "Add A.I.") are
+    // host-added non-players — skip the whole line.
+    if (/\b(a\.?i\.?|computer)\b/i.test(line)) {
+      pendingClanFor = null;
+      continue;
+    }
     if (/^team\s*[12]\s*[:.]?$/i.test(line)) {
       if (groups[groups.length - 1].length) groups.push([]);
       pendingClanFor = null;
@@ -1148,6 +1219,18 @@ function extractTeamsFromOcr(text) {
             groups[groups.length - 1].slice(0, 6)];
   }
   return null;
+}
+
+function namesFromBoxText(text) {
+  // One team box's OCR text -> names in slot (lane) order. Team
+  // header inside the box is chrome; A.I./EMPTY filtered upstream.
+  return extractOcrGroups(text).flat().slice(0, 6);
+}
+function teamsFromBoxTexts(texts) {
+  // [team1BoxText, team2BoxText] -> [team1Names, team2Names].
+  // Box identity is the team assignment, every read, no caching.
+  return [namesFromBoxText(texts && texts[0]),
+          namesFromBoxText(texts && texts[1])];
 }
 
 // ---------------------------------------------------------------- colors/flags
@@ -1627,16 +1710,20 @@ if (typeof document !== "undefined") {
   // Remembered screen-watch preference: the share picker itself can
   // never be pre-armed (platform rule), but one click re-arms.
   config.watch_preferred = configBool(config, "watch_preferred", false);
-  // OCR bounding box: default lobby box ON out of the box (derived
-  // from real lobby photos — no setup needed). A stored null means
-  // the user explicitly chose full frame; a stored object is their
-  // dragged custom box; anything invalid falls back to the default.
-  if (!("ocr_region" in config)) {
-    config.ocr_region = { ...DEFAULT_OCR_REGION };
-  } else if (config.ocr_region !== null) {
-    config.ocr_region = normalizeOcrRegion(config.ocr_region) ||
-      { ...DEFAULT_OCR_REGION };
+  // OCR bounding boxes: default team boxes ON out of the box
+  // (calibrated from a full-screen shot — no setup needed). Stored
+  // null = user explicitly chose full frame; stored pair = dragged
+  // custom boxes; invalid falls back to defaults.
+  if (!("ocr_regions" in config)) {
+    // Migrate the brief single-box form: explicit full frame stays
+    // full frame; anything else gets the calibrated team boxes.
+    config.ocr_regions = config.ocr_region === null
+      ? null : DEFAULT_OCR_REGIONS.map((r) => ({ ...r }));
+  } else if (config.ocr_regions !== null) {
+    config.ocr_regions = normalizeOcrRegions(config.ocr_regions) ||
+      DEFAULT_OCR_REGIONS.map((r) => ({ ...r }));
   }
+  delete config.ocr_region;
   config.proxy = config.proxy || ""; // "" = auto-detect
   const saveConfig = () => configStore.save(config);
   saveConfig(); // persist defaults/migration (opt-in scanning)
@@ -2035,6 +2122,7 @@ if (typeof document !== "undefined") {
     ocrRegionPanel: $("ocr-region-panel"),
     ocrRegionPreview: $("ocr-region-preview"),
     ocrRegionBox: $("ocr-region-box"),
+    ocrRegionBox2: $("ocr-region-box-2"),
     ocrRegionDefault: $("ocr-region-default"),
     ocrRegionFull: $("ocr-region-full"),
     ocrRegionDone: $("ocr-region-done"),
@@ -2468,45 +2556,52 @@ if (typeof document !== "undefined") {
   let regionBusy = false;       // OCR-box preview capture in flight
   let regionPreviewLive = false; // preview shows the watch video
 
-  // ---------------------------------------------------------- OCR box
+  // ---------------------------------------------------------- OCR boxes
   /* Watch/scan OCR and change detection operate ONLY inside
-   * config.ocr_region (default lobby box; null = full frame).
-   * Paste/drop deliberately OCRs the whole image: a screenshot may
-   * already be cropped to the roster, and applying frame fractions
-   * to it would cut names off. */
+   * config.ocr_regions ([Team1 box, Team2 box]; null = full frame).
+   * Each box OCRs separately; box identity is the team assignment,
+   * re-derived every read. Paste/drop deliberately OCRs the whole
+   * image: a screenshot may already be cropped to the roster. */
   function applyOcrRegionUi() {
     if (els.ocrRegionStatus) {
       els.ocrRegionStatus.textContent =
-        "🎯 " + ocrRegionLabel(config.ocr_region) +
+        "🎯 " + ocrRegionsLabel(config.ocr_regions) +
         ". Paste/drop screenshots are read whole.";
     }
-    positionOcrRegionBox(config.ocr_region);
+    positionOcrRegionBoxes(config.ocr_regions);
   }
-  function positionOcrRegionBox(region) {
-    if (!els.ocrRegionBox) return;
-    const r = normalizeOcrRegion(region) || { x: 0, y: 0, w: 1, h: 1 };
-    els.ocrRegionBox.style.left = `${r.x * 100}%`;
-    els.ocrRegionBox.style.top = `${r.y * 100}%`;
-    els.ocrRegionBox.style.width = `${r.w * 100}%`;
-    els.ocrRegionBox.style.height = `${r.h * 100}%`;
+  function positionOneBox(el, region) {
+    if (!el) return;
+    const r = normalizeOcrRegion(region);
+    el.hidden = !r;
+    if (!r) return;
+    el.style.left = `${r.x * 100}%`;
+    el.style.top = `${r.y * 100}%`;
+    el.style.width = `${r.w * 100}%`;
+    el.style.height = `${r.h * 100}%`;
   }
-  function setOcrRegion(region, message) {
-    config.ocr_region = normalizeOcrRegion(region);
+  function positionOcrRegionBoxes(regions) {
+    const rs = normalizeOcrRegions(regions);
+    positionOneBox(els.ocrRegionBox, rs && rs[0]);
+    positionOneBox(els.ocrRegionBox2, rs && rs[1]);
+  }
+  function setOcrRegions(regions, message) {
+    config.ocr_regions = normalizeOcrRegions(regions);
     saveConfig();
     applyOcrRegionUi();
     if (watchState) {
-      // Re-read immediately under the new box; the old signature was
-      // computed over different pixels and must not gate this.
-      watchState.lastSignature = null;
+      // Re-read immediately under the new boxes; old signatures and
+      // cached box texts were computed over different pixels.
+      watchState.lastSignatures = null;
+      watchState.boxTexts = [null, null];
       watchState.lastOcrAt = 0;
       watchState.lastCheckAt = 0;
       maybeWatchOcr(watchState);
     }
     if (message) setScreenScanStatus(message);
   }
-  function cropCanvasToRegion(source) {
-    const rect = ocrRegionPixels(config.ocr_region,
-                                 source.width, source.height);
+  function cropCanvasToRegion(source, region) {
+    const rect = ocrRegionPixels(region, source.width, source.height);
     if (!rect) return source;
     if (rect.sx === 0 && rect.sy === 0 &&
         rect.sw === source.width && rect.sh === source.height) {
@@ -2522,10 +2617,10 @@ if (typeof document !== "undefined") {
   function closeOcrRegionPanel() {
     if (!els.ocrRegionPanel) return;
     els.ocrRegionPanel.hidden = true;
-    // Detach preview media (keep the box overlay element). A live
-    // watch video keeps its stream; it just leaves the DOM.
     [...els.ocrRegionPreview.children].forEach((child) => {
-      if (child !== els.ocrRegionBox) child.remove();
+      if (child !== els.ocrRegionBox && child !== els.ocrRegionBox2) {
+        child.remove();
+      }
     });
     regionPreviewLive = false;
   }
@@ -2538,7 +2633,6 @@ if (typeof document !== "undefined") {
       { behavior: "smooth", block: "nearest" });
   }
   async function capturePreviewCanvas() {
-    // One frame for the box preview when watch isn't running.
     const stream = await requestDisplayStream();
     try {
       const video = document.createElement("video");
@@ -2571,38 +2665,39 @@ if (typeof document !== "undefined") {
   async function openOcrRegionSetter() {
     if (regionBusy) return;
     if (watchState) {
-      // Live preview straight from the watch stream.
       regionPreviewLive = true;
       openOcrRegionPanel(watchState.video);
       setScreenScanStatus(
-        "🎯 Drag a box around the lobby roster, then Done. " +
-        ocrRegionLabel(config.ocr_region) + ".");
+        "🎯 Drag each team box to move it, drag its bottom-right " +
+        "corner to resize, or drag elsewhere to redraw Team 1. " +
+        ocrRegionsLabel(config.ocr_regions) + ".");
       return;
     }
     if (screenScanBusy) {
       setScreenScanStatus("📷 A screen scan is already running — " +
-                          "wait for it to finish, then set the box.");
+                          "wait for it to finish, then set the boxes.");
       return;
     }
     if (!navigator.mediaDevices ||
         !navigator.mediaDevices.getDisplayMedia) {
       setScreenScanStatus(
         "🎯 Screen capture isn't available in this browser, so the " +
-        "box can't be previewed here. The default lobby box still " +
-        "applies to watch/scan where capture works.");
+        "boxes can't be previewed here. The default team boxes " +
+        "still apply to watch/scan where capture works.");
       return;
     }
     regionBusy = true;
     els.ocrRegionSet.disabled = true;
     setScreenScanStatus(
       "🎯 Opening screen picker — pick your StarCraft II window " +
-      "to preview the OCR box…");
+      "to preview the OCR boxes…");
     try {
       const canvas = await capturePreviewCanvas();
       openOcrRegionPanel(canvas);
       setScreenScanStatus(
-        "🎯 Drag a box around the lobby roster, then Done. " +
-        ocrRegionLabel(config.ocr_region) + ".");
+        "🎯 Drag each team box to move it, drag its bottom-right " +
+        "corner to resize. " + ocrRegionsLabel(config.ocr_regions) +
+        ".");
     } catch (e) {
       console.warn("[ocr-region] preview capture failed", e);
       setScreenScanStatus(screenCaptureErrorText(e));
@@ -2612,28 +2707,31 @@ if (typeof document !== "undefined") {
     }
   }
   if (els.ocrRegionSet) {
+    const defaultRegions = () =>
+      DEFAULT_OCR_REGIONS.map((r) => ({ ...r }));
     els.ocrRegionSet.addEventListener("click", openOcrRegionSetter);
     els.ocrRegionReset.addEventListener("click", () => {
-      setOcrRegion({ ...DEFAULT_OCR_REGION },
-        "🎯 OCR box reset to the default lobby box.");
+      setOcrRegions(defaultRegions(),
+        "🎯 OCR boxes reset to the default team boxes.");
     });
     els.ocrRegionDefault.addEventListener("click", () => {
-      setOcrRegion({ ...DEFAULT_OCR_REGION },
-        "🎯 Using the default lobby box.");
+      setOcrRegions(defaultRegions(),
+        "🎯 Using the default team boxes.");
     });
     els.ocrRegionFull.addEventListener("click", () => {
-      setOcrRegion(null,
-        "🎯 OCR box off — full frame. Menu/settings text can read " +
-        "as players; the default lobby box is safer.");
+      setOcrRegions(null,
+        "🎯 OCR boxes off — full frame. Menu/settings text can " +
+        "read as players; the default team boxes are safer.");
     });
     els.ocrRegionDone.addEventListener("click", () => {
       closeOcrRegionPanel();
-      setScreenScanStatus("🎯 " + ocrRegionLabel(config.ocr_region) +
+      setScreenScanStatus("🎯 " + ocrRegionsLabel(config.ocr_regions) +
                           " — saved.");
     });
-    // Drag on the preview: pointer fractions -> region, live overlay,
-    // saved on release (and applied to a running watch at once).
-    let dragStart = null;
+    // Drag: inside a box moves it, near its bottom-right corner
+    // resizes it, elsewhere redraws the nearer team box. Saved on
+    // release and applied to a running watch at once.
+    let drag = null; // {index, mode, start, orig}
     const previewFraction = (e) => {
       const rect = els.ocrRegionPreview.getBoundingClientRect();
       return {
@@ -2641,37 +2739,71 @@ if (typeof document !== "undefined") {
         y: (e.clientY - rect.top) / Math.max(1, rect.height),
       };
     };
+    const currentRegions = () =>
+      normalizeOcrRegions(config.ocr_regions) || defaultRegions();
     els.ocrRegionPreview.addEventListener("pointerdown", (e) => {
-      dragStart = previewFraction(e);
+      const at = previewFraction(e);
+      const regions = currentRegions();
+      let index = regions.findIndex((r) =>
+        at.x >= r.x && at.x <= r.x + r.w &&
+        at.y >= r.y && at.y <= r.y + r.h);
+      let mode = "move";
+      if (index < 0) {
+        index = at.y < 0.36 ? 0 : 1; // redraw nearer team panel
+        mode = "draw";
+      } else {
+        const r = regions[index];
+        if (Math.abs(at.x - (r.x + r.w)) < 0.035 &&
+            Math.abs(at.y - (r.y + r.h)) < 0.05) mode = "resize";
+      }
+      drag = { index, mode, start: at, orig: { ...regions[index] } };
       els.ocrRegionPreview.setPointerCapture(e.pointerId);
-      positionOcrRegionBox(ocrRegionFromDrag(dragStart, dragStart));
       e.preventDefault();
     });
+    const dragRegion = (at) => {
+      const o = drag.orig;
+      if (drag.mode === "draw") return ocrRegionFromDrag(drag.start, at);
+      if (drag.mode === "resize") {
+        return normalizeOcrRegion({
+          x: o.x, y: o.y,
+          w: Math.max(OCR_REGION_MIN, at.x - o.x),
+          h: Math.max(OCR_REGION_MIN, at.y - o.y) });
+      }
+      return normalizeOcrRegion({
+        x: o.x + at.x - drag.start.x, y: o.y + at.y - drag.start.y,
+        w: o.w, h: o.h });
+    };
     els.ocrRegionPreview.addEventListener("pointermove", (e) => {
-      if (!dragStart) return;
-      positionOcrRegionBox(
-        ocrRegionFromDrag(dragStart, previewFraction(e)));
+      if (!drag) return;
+      const regions = currentRegions();
+      regions[drag.index] = dragRegion(previewFraction(e));
+      positionOcrRegionBoxes(regions);
     });
     const finishDrag = (e) => {
-      if (!dragStart) return;
-      const end = previewFraction(e);
-      const region = ocrRegionFromDrag(dragStart, end);
-      const tooSmall = Math.abs(end.x - dragStart.x) < OCR_REGION_MIN ||
-        Math.abs(end.y - dragStart.y) < OCR_REGION_MIN;
-      dragStart = null;
+      if (!drag) return;
+      const at = previewFraction(e);
+      const region = dragRegion(at);
+      const tooSmall = drag.mode === "draw" &&
+        (Math.abs(at.x - drag.start.x) < OCR_REGION_MIN ||
+         Math.abs(at.y - drag.start.y) < OCR_REGION_MIN);
+      const index = drag.index;
+      drag = null;
       if (region && !tooSmall) {
-        setOcrRegion(region,
-          "🎯 Custom OCR box saved — " + ocrRegionLabel(region) + ".");
+        const regions = currentRegions();
+        regions[index] = region;
+        setOcrRegions(regions,
+          `🎯 Team ${index + 1} OCR box saved — ` +
+          ocrRegionsLabel(regions) + ".");
       } else {
-        applyOcrRegionUi(); // too small / full-frame drag: keep prior
+        applyOcrRegionUi();
         setScreenScanStatus(
           "🎯 That drag was too small to be a box — keeping " +
-          ocrRegionLabel(config.ocr_region).toLowerCase() + ".");
+          ocrRegionsLabel(config.ocr_regions).toLowerCase() + ".");
       }
     };
     els.ocrRegionPreview.addEventListener("pointerup", finishDrag);
     els.ocrRegionPreview.addEventListener("pointercancel", () => {
-      dragStart = null;
+      drag = null;
       applyOcrRegionUi();
     });
   }
@@ -2740,8 +2872,8 @@ if (typeof document !== "undefined") {
     const names = extractNamesFromOcr(text);
     if (!names.length) {
       setScreenScanStatus("📷 No candidate names found — make sure " +
-                "the lobby roster is visible inside the OCR box " +
-                "(🎯 Set OCR box to adjust), or type names in the " +
+                "the lobby roster is visible inside the OCR boxes " +
+                "(🎯 Set OCR boxes to adjust), or type names in the " +
                 "manual box.");
       return;
     }
@@ -2763,6 +2895,26 @@ if (typeof document !== "undefined") {
                 "read the team split — add a blank line between " +
                 "teams in the manual box, then Look up.");
     }
+    els.manual.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+  function applyOcrBoxTexts(texts) {
+    // One-shot scan with team boxes: assignment from box identity.
+    const teams = teamsFromBoxTexts(texts);
+    const names = teams.flat();
+    if (!names.length) {
+      setScreenScanStatus("📷 No candidate names found in the OCR " +
+        "boxes — make sure the team panels are inside them " +
+        "(🎯 Set OCR boxes to adjust), or type names manually.");
+      return;
+    }
+    const ordered = orientOcrTeams(
+      teams, stripClan(els.tag.value).toLowerCase());
+    els.manual.value = ordered[0].join("\n") +
+      (ordered[1].length ? "\n\n" + ordered[1].join("\n") : "");
+    lookupManualNames();
+    setScreenScanStatus(`📷 OCR found ${names.length} names in the ` +
+      "team boxes — looking up. Fix any misreads in the manual " +
+      "box and re-look-up.");
     els.manual.scrollIntoView({ behavior: "smooth", block: "nearest" });
   }
   function screenScanReset(generation) {
@@ -2799,8 +2951,8 @@ if (typeof document !== "undefined") {
       if (bitmap.close) bitmap.close();
       console.debug("[screen-scan] image frame",
                     `${canvas.width}x${canvas.height}`);
-      // Paste/drop: whole image (may already be cropped); the OCR
-      // box applies to screen watch/scan only. See OCR box note.
+      // Paste/drop: whole image (may already be cropped); team
+      // boxes apply to screen watch/scan only. See OCR boxes note.
       applyOcrText(await ocrCanvas(canvas));
     } catch (e) {
       console.warn("[screen-scan] image OCR failed", e);
@@ -2913,8 +3065,19 @@ if (typeof document !== "undefined") {
       console.debug("[screen-scan] frame grabbed",
                     `${canvas.width}x${canvas.height}`);
       setScreenScanStatus("📷 Loading OCR engine (first use only)…");
-      // One-shot scan OCRs inside the OCR box only.
-      applyOcrText(await ocrCanvas(cropCanvasToRegion(canvas)));
+      // One-shot scan OCRs each team box separately (box identity
+      // = team assignment); full frame falls back to header parse.
+      const regions = normalizeOcrRegions(config.ocr_regions);
+      if (regions) {
+        const texts = [];
+        for (const region of regions) {
+          texts.push(await ocrCanvas(
+            cropCanvasToRegion(canvas, region)));
+        }
+        applyOcrBoxTexts(texts);
+      } else {
+        applyOcrText(await ocrCanvas(canvas));
+      }
     } catch (e) {
       console.warn("[screen-scan] frame/OCR failed", e);
       setScreenScanStatus(
@@ -2955,10 +3118,10 @@ if (typeof document !== "undefined") {
       els.screenWatch.className = "toggle off";
     }
   }
-  function grabSignature(video) {
-    // Change detection over the OCR box only: menu animations or a
-    // chat blinking outside the roster must not trigger OCR.
-    const rect = ocrRegionPixels(config.ocr_region,
+  function grabSignature(video, region) {
+    // Change detection per team box only: menu animations or a
+    // chat blinking outside the panels must not trigger OCR.
+    const rect = ocrRegionPixels(region,
                                  video.videoWidth, video.videoHeight);
     const canvas = document.createElement("canvas");
     canvas.width = WATCH_SIGNATURE_W;
@@ -2973,10 +3136,10 @@ if (typeof document !== "undefined") {
     const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
     return frameSignature(data, canvas.width, canvas.height);
   }
-  function grabFrameCanvas(video) {
-    // OCR input: the OCR-box crop of the frame (full frame only if
-    // the user explicitly turned the box off), capped at 1920 wide.
-    const rect = ocrRegionPixels(config.ocr_region,
+  function grabFrameCanvas(video, region) {
+    // OCR input: one team-box crop (full frame only if the user
+    // explicitly turned boxes off), capped at 1920 wide.
+    const rect = ocrRegionPixels(region,
                                  video.videoWidth, video.videoHeight) ||
       { sx: 0, sy: 0, sw: video.videoWidth, sh: video.videoHeight };
     const scale = Math.min(1, 1920 / Math.max(1, rect.sw));
@@ -2988,10 +3151,15 @@ if (typeof document !== "undefined") {
       0, 0, canvas.width, canvas.height);
     return canvas;
   }
-  function applyWatchOcrText(w, text) {
-    const groups = extractOcrGroups(text);
+  function applyWatchOcrText(w, texts, boxTeams) {
+    // texts: [team1BoxText, team2BoxText] in box mode (assignment
+    // re-derived from box membership this read — team switches and
+    // host moves flip teams/orientation), or [fullFrameText].
+    const groups = boxTeams ? teamsFromBoxTexts(texts)
+                            : extractOcrGroups(texts[0]);
     const selfName = stripClan(els.tag.value).toLowerCase();
-    const decision = watchRosterDecision(w.appliedKey, groups, selfName);
+    const decision = watchRosterDecision(
+      w.appliedKey, groups, selfName, boxTeams);
     const when = new Date().toLocaleTimeString("en-GB");
     if (decision.action === "apply") {
       if (!w.hasRoster) {
@@ -3070,31 +3238,45 @@ if (typeof document !== "undefined") {
     if (now - w.lastCheckAt < WATCH_FRAME_INTERVAL_MS) return;
     w.lastCheckAt = now;
     if (!w.video.videoWidth) return;
-    let signature;
+    const regions = normalizeOcrRegions(config.ocr_regions);
+    const boxRegions = regions || [null]; // null entry = full frame
+    let signatures;
     try {
-      signature = grabSignature(w.video);
+      signatures = boxRegions.map((r) => grabSignature(w.video, r));
     } catch (e) {
       console.warn("[screen-watch] signature failed", e);
       return;
     }
-    // While a possible game start is pending (full roster vanished),
-    // re-OCR sooner so the sustained-evidence check confirms in
-    // ~20s instead of waiting out the 30s forced interval.
     const forceMs = gameStartDetector.pending
       ? 10000 : WATCH_FORCE_OCR_MS;
     const forced = now - w.lastOcrAt >= forceMs;
-    if (!forced && !frameChanged(signature, w.lastSignature)) return;
-    w.ocrBusy = true; // one OCR at a time; frames drop while busy
-    const canvas = grabFrameCanvas(w.video);
-    console.debug("[screen-watch] OCR",
-                  `${canvas.width}x${canvas.height}`,
+    // Per-box signatures: OCR only the box(es) whose pixels changed
+    // (a team switch changes both). Cached text for an unchanged
+    // box is reused; assignment still re-derives from both texts.
+    const changed = signaturesChanged(signatures, w.lastSignatures);
+    if (!forced && !changed.some(Boolean)) return;
+    const toOcr = boxRegions.map((_, i) =>
+      forced || changed[i] || w.boxTexts[i] === null ||
+      w.boxTexts[i] === undefined);
+    w.ocrBusy = true;
+    console.debug("[screen-watch] OCR boxes",
+                  toOcr.map((b) => b ? "ocr" : "cached").join("/"),
                   forced ? "(forced re-check)" : "(frame changed)");
-    ocrCanvas(canvas, true).then((text) => {
+    (async () => {
+      const texts = [...w.boxTexts];
+      for (let i = 0; i < boxRegions.length; i++) {
+        if (!toOcr[i]) continue;
+        const canvas = grabFrameCanvas(w.video, boxRegions[i]);
+        texts[i] = await ocrCanvas(canvas, true);
+      }
+      return texts;
+    })().then((texts) => {
       if (watchState !== w) return;
-      w.lastSignature = signature;
+      w.boxTexts = texts;
+      w.lastSignatures = signatures;
       w.lastOcrAt = Date.now();
       w.ocrErrors = 0;
-      applyWatchOcrText(w, text);
+      applyWatchOcrText(w, texts, Boolean(regions));
     }).catch((e) => {
       if (watchState !== w) return;
       w.ocrErrors += 1;
@@ -3243,7 +3425,8 @@ if (typeof document !== "undefined") {
       return;
     }
     const w = {
-      stream, video, lastSignature: null, lastCheckAt: 0,
+      stream, video, lastSignatures: null, boxTexts: [null, null],
+      lastCheckAt: 0,
       lastOcrAt: 0, ocrBusy: false, ocrErrors: 0, appliedKey: null,
       hasRoster: false, sessionId: null, lastAction: null,
       rvfcId: null, timerId: null,
@@ -3264,8 +3447,8 @@ if (typeof document !== "undefined") {
       "👁 Watching your StarCraft II window — roster updates as " +
       "players join/leave. Alt-tab to the game freely; frames are " +
       "read locally and never uploaded. " +
-      ocrRegionLabel(config.ocr_region) +
-      " (🎯 Set OCR box to adjust). Stop here or via Chrome's " +
+      ocrRegionsLabel(config.ocr_regions) +
+      " (🎯 Set OCR boxes to adjust). Stop here or via Chrome's " +
       "sharing bar.");
     console.debug("[screen-watch] started",
                   `${video.videoWidth}x${video.videoHeight}`,
@@ -3692,8 +3875,10 @@ if (typeof module !== "undefined" && module.exports) {
     screenCaptureErrorText, SCREEN_PICKER_TIMEOUT_MS,
     displayMediaConstraints, frameSignature, frameChangeRatio,
     frameChanged, orientOcrTeams, watchRosterDecision,
-    DEFAULT_OCR_REGION, normalizeOcrRegion, ocrRegionPixels,
+    DEFAULT_OCR_REGIONS, normalizeOcrRegion, ocrRegionPixels,
     ocrRegionFromDrag, ocrRegionEquals, ocrRegionLabel,
+    normalizeOcrRegions, ocrRegionsEqual, ocrRegionsLabel,
+    signaturesChanged, namesFromBoxText, teamsFromBoxTexts,
     feedShouldYieldToWatch, GameStartDetector,
     GAME_START_FEED_GONE_MS, GAME_START_WATCH_GONE_MS,
     WATCH_FRAME_INTERVAL_MS, WATCH_FORCE_OCR_MS, WATCH_CHANGE_RATIO,

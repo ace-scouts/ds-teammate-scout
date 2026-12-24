@@ -1175,72 +1175,120 @@ assert ds.verdict(only_self, unrated_opp).startswith(
     "Only your rating found so far"), ds.verdict(only_self, unrated_opp)
 assert "No ratings" not in ds.verdict(only_self, unrated_opp)
 
-# --- OCR bounding box: default, crop math, clamping, fallback ---
-# Conservative photo-derived estimate (right/bottom edges 70%),
-# pending full-screen calibration. Mirrors docs/app.js.
-assert ds.DEFAULT_OCR_REGION == {"x": 0.02, "y": 0.14, "w": 0.68, "h": 0.56}
-assert "default lobby box" in ds.ocr_region_label(ds.DEFAULT_OCR_REGION)
-assert "full frame" in ds.ocr_region_label(None)
-assert ds.ocr_region_pixels(ds.DEFAULT_OCR_REGION, 1920, 1080) == \
-    (38, 151, 1344, 756)
-assert ds.ocr_region_pixels(ds.DEFAULT_OCR_REGION, 1280, 720) == \
-    (25, 100, 896, 504)
+# --- OCR bounding boxes: two team boxes, crop, team assignment ---
+# Calibrated from Josh's 3840x2160 full-screen shot: panels
+# x 0.044-0.537, Team 1 y 0.130-0.352, Team 2 y 0.360-0.582,
+# Settings starts x 0.549. Right edge 0.545 excludes Settings.
+assert ds.DEFAULT_OCR_REGIONS == [
+    {"x": 0.035, "y": 0.120, "w": 0.510, "h": 0.242},
+    {"x": 0.035, "y": 0.350, "w": 0.510, "h": 0.242}]
+assert all(r["x"] + r["w"] < 0.549 for r in ds.DEFAULT_OCR_REGIONS)
+assert "default team boxes" in ds.ocr_regions_label(
+    ds.DEFAULT_OCR_REGIONS)
+assert "full frame" in ds.ocr_regions_label(None)
+assert ds.normalize_ocr_regions(None) is None
+assert ds.normalize_ocr_regions([{"x": 0.1}]) is None
+assert ds.ocr_region_pixels(ds.DEFAULT_OCR_REGIONS[0], 1920, 1080) == \
+    (67, 129, 1047, 391)
+assert ds.ocr_region_pixels(ds.DEFAULT_OCR_REGIONS[1], 1920, 1080) == \
+    (67, 378, 1047, 640)
+assert ds.ocr_region_pixels(ds.DEFAULT_OCR_REGIONS[0], 1280, 720) == \
+    (44, 86, 698, 261)
 assert ds.ocr_region_pixels(None, 800, 600) == (0, 0, 800, 600)
 assert ds.ocr_region_pixels({"x": "no"}, 800, 600) == (0, 0, 800, 600)
-assert ds.ocr_region_pixels(ds.DEFAULT_OCR_REGION, 0, 600) is None
+assert ds.ocr_region_pixels(ds.DEFAULT_OCR_REGIONS[0], 0, 600) is None
 assert ds.normalize_ocr_region(
     {"x": -0.5, "y": 0.9, "w": 3, "h": 0.001}) == \
     {"x": 0, "y": 0.9, "w": 1, "h": 0.03}
 assert ds.normalize_ocr_region({"x": 0, "y": 0, "w": 1, "h": 1}) is None
-assert ds.normalize_ocr_region(None) is None
-assert ds.normalize_ocr_region(
-    {"x": float("nan"), "y": 0, "w": 1, "h": 1}) is None
 assert ds.ocr_region_from_drag({"x": 0.7, "y": 0.7},
                                {"x": 0.1, "y": 0.2}) == \
     {"x": 0.1, "y": 0.2, "w": 0.6, "h": 0.5}
-# crop is the OCR/signature input: fake image records the box, and
-# a real Pillow image crops to the expected size (Settings x>0.70,
-# tabs y<0.14 outside at any resolution)
 class _FakeImg:
     width, height = 1920, 1080
     def crop(self, box):
         return box
-assert ds.crop_image_to_region(_FakeImg(), ds.DEFAULT_OCR_REGION) == \
-    (38, 151, 1344, 756)
+assert ds.crop_image_to_region(_FakeImg(), ds.DEFAULT_OCR_REGIONS[0]) == \
+    (67, 129, 1047, 391)
+assert ds.crop_image_to_region(_FakeImg(), ds.DEFAULT_OCR_REGIONS[1]) == \
+    (67, 378, 1047, 640)
 assert ds.crop_image_to_region(_FakeImg(), None).width == 1920
 try:
     from PIL import Image as _Image
     _cropped = ds.crop_image_to_region(
-        _Image.new("RGB", (1920, 1080)), ds.DEFAULT_OCR_REGION)
-    assert _cropped.size == (1306, 605), _cropped.size
-    # signature of the crop differs from full-frame signature input
+        _Image.new("RGB", (1920, 1080)), ds.DEFAULT_OCR_REGIONS[0])
+    assert _cropped.size == (980, 262), _cropped.size
     assert ds.image_signature(_cropped) is not None
 except ImportError:
-    pass  # Pillow optional; fake-image assertions above cover math
-# config: default ON when unset, explicit full frame preserved,
-# custom box preserved, invalid falls back to default
+    pass
+# box identity = team assignment, no headers needed; EMPTY and
+# host-added A.I. slots are not players, never counted
+assert ds.teams_from_box_texts([
+    "Jonas(Host)\n<CO19>\nMateA Protoss\nEMPTY",
+    "OppA Zerg\nElite A.I.\nComputer\nOppB Terran"]) == \
+    [["<CO19> Jonas", "MateA"], ["OppA", "OppB"]]
+assert ds.extract_names_from_ocr(
+    "Add A.I.\nAdd Player\nVery Hard A.I.\nRealName") == ["RealName"]
+# team switch flips assignment; Josh switching flips orientation
+_before = ds.watch_roster_decision(
+    None, ds.teams_from_box_texts(["Jonas\nSwitcher", "OppA"]),
+    "jonas", box_teams=True)
+assert _before["teams"] == [["Jonas", "Switcher"], ["OppA"]], _before
+_after = ds.watch_roster_decision(
+    _before["key"],
+    ds.teams_from_box_texts(["Jonas", "OppA\nSwitcher"]),
+    "jonas", box_teams=True)
+assert _after["action"] == "apply"
+assert _after["teams"] == [["Jonas"], ["OppA", "Switcher"]], _after
+_self = ds.watch_roster_decision(
+    _after["key"],
+    ds.teams_from_box_texts(["OppA\nSwitcher", "Jonas\nMateB"]),
+    "jonas", box_teams=True)
+assert _self["teams"] == [["Jonas", "MateB"], ["OppA", "Switcher"]]
+_filling = ds.watch_roster_decision(
+    None, [["Jonas", "MateA"], []], "jonas", box_teams=True)
+assert _filling["teams"] == [["Jonas", "MateA"], []]
+_ai = ds.watch_roster_decision(
+    None, ds.teams_from_box_texts(
+        ["Jonas\nMateA\nMateB", "OppA\nOppB\nElite A.I."]),
+    "jonas", box_teams=True)
+assert len(_ai["names"]) == 5, _ai  # AI not counted as 6th player
+# per-box signatures: only changed box flags
+try:
+    from PIL import Image as _Img2
+    _black = ds.image_signature(_Img2.new("RGB", (64, 64), "black"))
+    _white = ds.image_signature(_Img2.new("RGB", (64, 64), "white"))
+    assert ds.signatures_changed([_black, _white],
+                                 [_black, _black]) == [False, True]
+    assert ds.signatures_changed([_black], None) == [True]
+except ImportError:
+    pass
+# config: defaults ON unset, explicit full frame preserved, custom
+# pair preserved, invalid falls back, single-box form migrates
 import tempfile as _tempfile
 with _tempfile.TemporaryDirectory() as _d:
     _cfg = os.path.join(_d, "config.json")
     _s = ds.Scout(cache_path=os.path.join(_d, "cache.json"),
                   config_path=_cfg)
-    assert _s.config["ocr_region"] == ds.DEFAULT_OCR_REGION
-    _s.config["ocr_region"] = None
+    assert _s.config["ocr_regions"] == ds.DEFAULT_OCR_REGIONS
+    _s.config["ocr_regions"] = None
     _s.save()
     _s2 = ds.Scout(cache_path=os.path.join(_d, "cache.json"),
                    config_path=_cfg)
-    assert _s2.config["ocr_region"] is None
-    _s2.config["ocr_region"] = {"x": 0.1, "y": 0.2, "w": 0.5, "h": 0.4}
+    assert _s2.config["ocr_regions"] is None
+    _custom = [{"x": 0.1, "y": 0.2, "w": 0.5, "h": 0.2},
+               {"x": 0.1, "y": 0.45, "w": 0.5, "h": 0.2}]
+    _s2.config["ocr_regions"] = _custom
     _s2.save()
     _s3 = ds.Scout(cache_path=os.path.join(_d, "cache.json"),
                    config_path=_cfg)
-    assert _s3.config["ocr_region"] == \
-        {"x": 0.1, "y": 0.2, "w": 0.5, "h": 0.4}
-    _s3.config["ocr_region"] = {"bogus": True}
+    assert _s3.config["ocr_regions"] == _custom
+    _s3.config["ocr_regions"] = [{"bogus": True}]
     _s3.save()
     _s4 = ds.Scout(cache_path=os.path.join(_d, "cache.json"),
                    config_path=_cfg)
-    assert _s4.config["ocr_region"] == ds.DEFAULT_OCR_REGION
+    assert _s4.config["ocr_regions"] == ds.DEFAULT_OCR_REGIONS
+    assert "ocr_region" not in _s4.config
 
 print("offline tests: ALL PASS")
 print("sample verdict:", v)
