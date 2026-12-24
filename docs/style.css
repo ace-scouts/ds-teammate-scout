@@ -141,6 +141,7 @@ tr.player.red { background: var(--red); }
 tr.player.unknown { background: var(--unknown); color: #c3cad9; }
 tr.player.banned { background: var(--banned); color: #fff; }
 tr.player.selected { outline: 2px solid var(--accent); outline-offset: -2px; }
+tr.player.direct-opp { outline: 3px solid #f5c542; outline-offset: -3px; font-weight: 700; }
 tr.section td {
   background: #232c44; color: #fff; font-weight: 700;
   letter-spacing: .08em; padding: 5px 8px;
@@ -253,3 +254,8 @@ textarea:focus-visible, summary:focus-visible, a:focus-visible {
 @media (prefers-reduced-motion: reduce) {
   * { scroll-behavior: auto !important; transition: none !important; }
 }
+.ocr-debug-out { white-space: pre-wrap; font-size: 0.8em; max-height: 16em;
+  overflow: auto; border: 1px solid #888; padding: 0.5em; }
+.hop-history { margin: 0.5em 0; font-size: 0.9em; }
+.hop-history ul { margin: 0.3em 0; padding-left: 1.2em; }
+.hop-verdict { opacity: 0.75; }

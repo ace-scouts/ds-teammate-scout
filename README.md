@@ -22,6 +22,18 @@ roster, lanes, score, and verdict in a native window.*
   across from; the app calls each lane win/toss-up/lose and suggests a slot
   swap when reassigning your team would improve the lanes.
 - **Leave/stay score + win-chance estimate**, with a plain-English verdict.
+- **🎯 Direct opponent** — the player across from you is highlighted,
+  counts double in the verdict/score/lanes, and the verdict shows
+  their selected race (watch OCR) or ds-rating main plus your
+  historical direct-matchup baseline (Terran 51-7 ~88%, Protoss
+  36-8 ~82%, Zerg 35-11 ~76%; baseline, not a guarantee).
+- **⚠ Teammate leave risk** — ds-rating leave/AFK rates parsed during
+  enrichment; teammates flag at ≥10% leaves or ≥3% AFK (50+ games).
+- **⛽ Early double-gas** — enrichment samples each player's 15 most
+  recent ds-rating game logs in the background; flagging
+  `⛽ early double-gas ×N/15` means they built gas 2+ times within
+  the first 60 seconds in more than one sampled game (greedy,
+  punishable). Unknown/failed samples show no flag.
 - **Manual ban list** — mark a player as bad; they're flagged instantly
   (dark red, ⛔) whenever they appear, with a sound alert.
 - **Played-with-before history**, sound alerts for banned/red teammates,
@@ -211,6 +223,23 @@ too-few-games rows stay gray.
   triggers it; leaving a full lobby by hand eventually does — one
   click turns scanning back on. Web toggle: **Settings → Turn
   scanning/watch off when my game starts**.
+
+- **Watch roster lifecycle**: slot-based reads (player/EMPTY/A.I./
+  unknown per slot, race from the dropdown), EMPTY-slot occupancy
+  ground truth (fewer names than slots-minus-EMPTY = incomplete
+  read, held for re-OCR), a regression guard (a weaker read must
+  repeat 3× before shrinking an established roster; ≥2 new names =
+  new lobby, applies at once), fuzzy self-name matching (one OCR
+  character off still counts as you), feed exact-name correction of
+  OCR spellings on strong match, and a 60-second stale lag after
+  the lobby disappears — roster kept, marked stale with countdown,
+  for lobby-hop review, then cleared (game-start auto-off overrides
+  the lag). **🧭 Lobby hops** keeps the last 8 lobbies this session
+  (deduped by player-set fingerprint, 10-minute expiry, collapsed,
+  one line each; full lobbies mark countdown/starting). **🐛 OCR
+  debug** shows the boxes, decision, slots, and raw OCR text per
+  pass. Periodic forced re-OCR (30s; 5s while a weaker read awaits
+  confirmation) runs regardless of pixel signatures.
 
 ## Run it (Windows)
 

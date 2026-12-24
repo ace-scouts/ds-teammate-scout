@@ -195,7 +195,11 @@ finally:
 # --- negative results: short TTL; errors: never cached as not-found ---
 import json, time
 now = time.time()
-assert ds.cache_entry_fresh({"found": True, "_ts": now - 11 * 3600}, now)
+assert ds.cache_entry_fresh(
+    {"found": True, "_ts": now - 11 * 3600,
+     "_enrich_v": ds.ENRICHMENT_VERSION}, now)
+# pre-gas/leave cache entries re-enrich once
+assert not ds.cache_entry_fresh({"found": True, "_ts": now}, now)
 assert not ds.cache_entry_fresh({"found": True, "_ts": now - 13 * 3600}, now)
 assert ds.cache_entry_fresh({"found": False, "_ts": now - 9 * 60}, now)
 assert not ds.cache_entry_fresh({"found": False, "_ts": now - 11 * 60}, now)
@@ -909,7 +913,8 @@ lanes = ds.lane_matchups(
 assert [l["result"] for l in lanes] == ["win", "lose", "lose"], lanes
 assert lanes[0]["diff"] == 2909 and not lanes[0]["rough"]
 assert lanes[1]["rough"]  # winrate-implied estimate
-assert ds.lane_text(lanes[0]) == "1) You ▸ win (+2,909)"
+assert lanes[0]["is_direct"] and not lanes[1]["is_direct"]
+assert ds.lane_text(lanes[0]) == "🎯 1) You ▸ win (+2,909)"
 # thresholds: >500 win, 500 toss-up, <-500 lose
 assert ds.lane_matchups([gp("A", 4001)], [gp("X", 3500)])[0]["result"] == "win"
 assert ds.lane_matchups([gp("A", 4000)], [gp("X", 3500)])[0]["result"] == "toss-up"
@@ -925,12 +930,14 @@ assert len(ds.lane_matchups([gp("A", 4000), gp("B", 4000)],
 # incomplete / uneven lobby: lanes omitted gracefully
 assert ds.lane_matchups([gp("A", 4000)] * 3, [gp("X", 4000)] * 2) == []
 assert ds.lane_matchups([], []) == []
-# lanes feed the score: losing 2, winning 0 = extra -2.0 total
+# lanes feed the score: losing 2, winning 0 = -2.0 lane adjustment,
+# plus direct opponent (X 6109) weighted double in opponent avg:
+# plain opp avg 5369.7 vs weighted 5554.5 -> another -0.62
 lane_mine = [gp("You", 6109), gp("A", 3000), gp("B", 3000)]
 lane_opp = [gp("X", 6109), gp("Y", 5000), gp("Z", 5000)]
 no_lane = ds.lobby_metrics(lane_mine, lane_opp, use_lanes=False)
 with_lane = ds.lobby_metrics(lane_mine, lane_opp, use_lanes=True)
-assert abs((with_lane["score"] - no_lane["score"]) - (-2.0)) < 1e-9, \
+assert abs((with_lane["score"] - no_lane["score"]) - (-2.6167)) < 1e-3, \
     (no_lane, with_lane)
 assert len(with_lane["lanes"]) == 3 and no_lane["lanes"] == []
 
@@ -955,12 +962,14 @@ rot = ds.lane_swap_advice(
 assert rot["perm"] == (2, 0, 1) and rot["moved_self"], rot
 assert rot["text"] == ("💡 Reorder: WeakMate→1, You→2, MidMate→3 → "
                        "lanes 2W-0T-1L (now 1W-1T-1L)"), rot["text"]
-# Self-move tie-break: a rotation moving you ties the 2<->3 swap on
-# score; the swap that leaves you in place wins
+# Direct-lane weighting: your lane counts double in lane score, so
+# the rotation that puts you across the weakest opponent (direct
+# win) beats the 2<->3 swap that leaves you in place
 tie = ds.lane_swap_advice(
     [gp("You", 6109), gp("MidMate", 4700), gp("WeakMate", 4000)],
     [gp("X", 4950), gp("Y", 5700), gp("Z", 4900)])
-assert tie["perm"] == (0, 2, 1) and not tie["moved_self"], tie
+assert tie["perm"] == (1, 2, 0) and tie["moved_self"], tie
+assert tie["lanes"][2]["is_direct"] and tie["lanes"][2]["result"] == "win"
 # banned teammate: optimizer sacrifices them across from the strongest
 # opponent (slot 1 vs X 6000); verdict score still auto-leave -9.9
 banned_mine = [gp("You", 6109), gp("MidMate", 3900),
@@ -1289,6 +1298,305 @@ with _tempfile.TemporaryDirectory() as _d:
                    config_path=_cfg)
     assert _s4.config["ocr_regions"] == ds.DEFAULT_OCR_REGIONS
     assert "ocr_region" not in _s4.config
+
+# --- early double-gas: game-log parsing, aggregation, flag ---
+GAME_LOG_FIXTURE = """
+<html><body><h6>game log</h6><table>
+<tr><td><span>00:00</span> <span>game started</span></td></tr>
+<tr><td><span>00:19</span> <span>gas 1</span> <span>-50</span>
+<a href="/player/37518">Manwich</a></td></tr>
+<tr><td><span>00:29</span> <span>gas 1</span> <span>+389</span>
+<a href="/player/197450">ColourfoLife</a></td></tr>
+<tr><td><span>00:45</span> <span>gas 2</span> <span>+100</span>
+<a href="/player/197450">ColourfoLife</a></td></tr>
+<tr><td><span>01:00</span> <span>gas 3</span> <span>+50</span>
+<a href="/player/197450">ColourfoLife</a></td></tr>
+<tr><td><span>01:01</span> <span>gas 4</span> <span>+10</span>
+<a href="/player/197450">ColourfoLife</a></td></tr>
+<tr><td><span>03:02</span> <span>← cannon destroyed</span></td></tr>
+<tr><td><span>03:09</span> <span>gas 1</span> <span>+309</span>
+<a href="/player/141483">&lt;CO19&gt;&nbsp;Jonas</a></td></tr>
+<tr><td><span>09:23</span> <span>bunker destroyed →</span></td></tr>
+</table></body></html>
+"""
+# <=60s counts (00:29, 00:45, 01:00), 01:01 doesn't; others ignored
+assert ds.parse_game_log_early_gas(
+    GAME_LOG_FIXTURE, "197450", "ColourfoLife") == 3
+assert ds.parse_game_log_early_gas(
+    GAME_LOG_FIXTURE, "141483", "<CO19> Jonas") == 0
+assert ds.parse_game_log_early_gas(
+    GAME_LOG_FIXTURE, "37518", "Manwich") == 1
+# unidentified player: None, never guessed
+assert ds.parse_game_log_early_gas(
+    GAME_LOG_FIXTURE, "999999", "Nobody") is None
+# clan-tagged actor name fallback when no id link in the row
+assert ds.parse_game_log_early_gas(
+    "<table><tr><td>00:10 gas 1 +300 &lt;CLAN&gt; Greedy</td></tr>"
+    "<tr><td>00:50 gas 2 +100 Greedy</td></tr></table>",
+    None, "Greedy") == 2
+assert ds.parse_game_ids_html(
+    '<a href="/game/111">a</a><a href="/game/222">b</a>'
+    '<a href="/game/111">dup</a><a href="/player/5">p</a>') == ["111", "222"]
+# aggregation: >1 double-gas game flags, exactly 1 does not,
+# unknown (None) games don't count toward sample or flag
+stats = ds.early_double_gas_stats([2, 0, 3, None, 1])
+assert stats == {"early_double_gas_games": 2,
+                 "early_gas_sampled_games": 4}, stats
+greedy = {"found": True, "rating": 4000, "games": 500,
+          "winrate": "50%", "early_double_gas_games": 2,
+          "early_gas_sampled_games": 15}
+assert "⛽ early double-gas ×2/15" in ds.player_flags(greedy)
+assert not any("double-gas" in f for f in ds.player_flags(
+    dict(greedy, early_double_gas_games=1)))
+assert not any("double-gas" in f for f in ds.player_flags(
+    {"found": True, "rating": 4000, "games": 500, "winrate": "50%"}))
+
+# --- leave risk: profile parse, thresholds, teammate-only flag ---
+prof = ds.parse_profile_html(
+    "Chats 320 gg 58 (39%) other leaves 46 (30.9%) afk 7 (4.7%) "
+    "region na")
+assert prof["leaves"] == 46 and prof["leave_rate"] == 30.9, prof
+assert prof["afk"] == 7 and prof["afk_rate"] == 4.7, prof
+prof0 = ds.parse_profile_html("other leaves 50 (2.5%) afk 0 region na")
+assert prof0["afk"] == 0 and prof0["afk_rate"] == 0.0, prof0
+leaver = {"found": True, "rating": 4000, "games": 149,
+          "winrate": "50%", "leave_rate": 30.9, "afk_rate": 4.7}
+assert ds.leave_risk(leaver) is not None
+assert "⚠ leave risk (leaves 30.9%, afk 4.7%)" in \
+    ds.player_flags(leaver, is_teammate=True)
+assert not any("leave risk" in f
+               for f in ds.player_flags(leaver, is_teammate=False))
+assert ds.leave_risk(dict(leaver, leave_rate=2.5, afk_rate=0.0)) is None
+assert ds.leave_risk(dict(leaver, games=20)) is None  # tiny sample
+assert ds.leave_risk({"games": 500}) is None          # unknown
+
+# --- direct opponent + matchup baseline ---
+dmine = [gp("Mate", 4000), gp("Jonas", 5818), gp("Mate2", 4000)]
+dopp = [gp("OppA", 4000),
+        dict(gp("OppZ", 4500), main_commander="zerg"),
+        gp("OppC", 4000)]
+d = ds.direct_opponent(dmine, dopp, "Jonas")
+assert d["name"] == "OppZ" and d["race"] == "zerg" and d["index"] == 1, d
+dtxt = ds.direct_opponent_text(dmine, dopp, "Jonas")
+assert "🎯 Direct opponent: OppZ (zerg main, 4,500)" in dtxt, dtxt
+assert "~76% (35-11)" in dtxt and "not a guarantee" in dtxt, dtxt
+# unknown race labeled, no baseline invented
+dopp_unknown = [gp("OppA", 4000), gp("OppB", 4500), gp("OppC", 4000)]
+dtxt2 = ds.direct_opponent_text(dmine, dopp_unknown, "Jonas")
+assert "race unknown yet" in dtxt2 and "baseline" not in dtxt2, dtxt2
+assert ds.direct_opponent(dmine, dopp, "Nobody") is None
+# verdict carries direct line only when slot order known
+assert "Direct opponent" in ds.verdict(dmine, dopp, "Jonas", True)
+assert "Direct opponent" not in ds.verdict(dmine, dopp, "Jonas", False)
+
+# --- watch regression guard: shrink held, confirmed shrink applies,
+# team switch immediate, lobby change immediate, session end clears ---
+def _dec(teams, prev=None):
+    return ds.watch_roster_decision(prev, teams, "jonas", box_teams=True)
+
+full = [["Jonas", "ZeROW", "MateB"], ["OppA", "OppB", "OppC"]]
+partial = [["Jonas", "ZeROW"], ["OppA", "OppB", "OppC"]]
+guard = ds.create_watch_guard()
+g1 = ds.guard_watch_decision(guard, _dec(full))
+assert g1["action"] == "apply" and len(g1["names"]) == 6, g1
+# one partial read (static lobby OCR shrink): roster stays 3v3
+g2 = ds.guard_watch_decision(guard, _dec(partial, g1["key"]))
+assert g2["action"] == "hold" and len(g2["names"]) == 6, g2
+assert g2["teams"] == full, g2
+# back to full: pending resets, unchanged
+g3 = ds.guard_watch_decision(guard, _dec(full, g1["key"]))
+assert g3["action"] == "unchanged", g3
+# repeated identical partial reads eventually accept (genuine leave)
+for _i in range(ds.WATCH_SHRINK_CONFIRM_READS - 1):
+    gh = ds.guard_watch_decision(guard, _dec(partial, g1["key"]))
+    assert gh["action"] == "hold", gh
+g4 = ds.guard_watch_decision(guard, _dec(partial, g1["key"]))
+assert g4["action"] == "apply" and len(g4["names"]) == 5, g4
+# growth back to full applies immediately (superset)
+g5 = ds.guard_watch_decision(guard, _dec(full, g4["key"]))
+assert g5["action"] == "apply" and len(g5["names"]) == 6, g5
+# team switch (same set) flips immediately
+switched = [["Jonas", "MateB", "OppA"], ["ZeROW", "OppB", "OppC"]]
+g6 = ds.guard_watch_decision(guard, _dec(switched, g5["key"]))
+assert g6["action"] == "apply" and g6["teams"] == switched, g6
+# name degradation one-for-one (ZeROW -> XSF) is held
+degraded = [["Jonas", "MateB", "OppA"], ["XSF", "OppB", "OppC"]]
+g7 = ds.guard_watch_decision(guard, _dec(degraded, g6["key"]))
+assert g7["action"] == "hold" and g7["teams"] == switched, g7
+# genuine lobby change (>=2 new names) applies at once
+new_lobby = [["Jonas", "XDwowXD", "Xotag"],
+             ["Mogis", "RainWizard", "BloodStorm"]]
+g8 = ds.guard_watch_decision(guard, _dec(new_lobby, g6["key"]))
+assert g8["action"] == "apply" and g8["teams"] == new_lobby, g8
+# Jonas leaves (self-absent): no-lobby ends session, next lobby
+# smaller roster applies without confirmation against the old one
+g9 = ds.guard_watch_decision(
+    guard, _dec([["XDwowXD", "Xotag"], ["Mogis", "RainWizard"]],
+                g8["key"]))
+assert g9["action"] == "stale" and g9["reason"] == "self-absent", g9
+g10 = ds.guard_watch_decision(
+    guard, _dec([["Jonas", "NewMate"], ["OppX", "OppY"]], None))
+assert g10["action"] == "apply", g10
+
+# --- photo-layout names: EMPTY slots and (Host) never players ---
+photo_teams = ds.teams_from_box_texts([
+    "Jonas\n<CO19>\nProtoss\nXDwowXD Protoss\nEMPTY",
+    "Mogis(Host) Random\nRainWizard Protoss\nBloodStorm Random"])
+assert photo_teams == [["<CO19> Jonas", "XDwowXD"],
+                       ["Mogis", "RainWizard", "BloodStorm"]], photo_teams
+photo2 = ds.teams_from_box_texts([
+    "XDwowXD Protoss\nXotag\n<DirekS>\nRandom\nEMPTY",
+    "Mogis(Host) Random\nRainWizard Protoss\nBloodStorm Random"])
+assert photo2[0] == ["XDwowXD", "<DirekS> Xotag"], photo2
+
+# --- EMPTY-slot occupancy trigger (Josh, Dec 23 2026) ---
+occ = ds.box_occupancy_from_texts([
+    "Jonas Protoss\nXDwowXD Protoss\nEMPTY",
+    "Mogis(Host) Random\nRainWizard Protoss\nBloodStorm Random"])
+assert occ[0] == {"empty": 1, "ai": 0, "expected": 2}, occ
+assert occ[1] == {"empty": 0, "ai": 0, "expected": 3}, occ
+occ_ai = ds.box_occupancy_from_texts(["Jonas\nMate\nElite A.I.", ""])
+assert occ_ai[0]["expected"] == 2 and occ_ai[0]["ai"] == 1, occ_ai
+# 2 names + 1 EMPTY = complete 2-player team, accepted at once
+guard2 = ds.create_watch_guard()
+complete2 = ds.watch_roster_decision(
+    None, [["Jonas", "XDwowXD"], ["Mogis", "RainWizard", "BloodStorm"]],
+    "jonas", box_teams=True, occupancy=occ)
+assert complete2["action"] == "apply", complete2
+assert ds.guard_watch_decision(guard2, complete2)["action"] == "apply"
+# established 3, then 2 names + 0 EMPTY = incomplete: hold previous 3
+guard3 = ds.create_watch_guard()
+full3 = ds.watch_roster_decision(
+    None, [["Jonas", "ZeROW", "MateB"], ["OppA", "OppB", "OppC"]],
+    "jonas", box_teams=True,
+    occupancy=[{"empty": 0, "ai": 0, "expected": 3}] * 2)
+assert ds.guard_watch_decision(guard3, full3)["action"] == "apply"
+partial_read = ds.watch_roster_decision(
+    full3["key"], [["Jonas", "ZeROW"], ["OppA", "OppB", "OppC"]],
+    "jonas", box_teams=True,
+    occupancy=[{"empty": 0, "ai": 0, "expected": 3}] * 2)
+assert partial_read["action"] == "partial", partial_read
+held = ds.guard_watch_decision(guard3, partial_read)
+assert held["action"] == "hold" and len(held["names"]) == 6, held
+# EMPTY appearing where the player was = genuine leave: complete
+# 2-player read, confirmed over repeated reads, removal accepted
+leave_read = ds.watch_roster_decision(
+    full3["key"], [["Jonas", "ZeROW"], ["OppA", "OppB", "OppC"]],
+    "jonas", box_teams=True,
+    occupancy=[{"empty": 1, "ai": 0, "expected": 2},
+               {"empty": 0, "ai": 0, "expected": 3}])
+assert leave_read["action"] == "apply", leave_read
+# cumulative: partial read counted once, EMPTY makes it complete,
+# two more identical reads accept the removal
+assert ds.guard_watch_decision(guard3, leave_read)["action"] == "hold"
+accepted = ds.guard_watch_decision(guard3, leave_read)
+assert accepted["action"] == "apply" and len(accepted["names"]) == 5
+# partial with no established roster: held, then confirmed partial
+# reads apply as best available
+guard4 = ds.create_watch_guard()
+for _i in range(ds.WATCH_SHRINK_CONFIRM_READS - 1):
+    assert ds.guard_watch_decision(
+        guard4, partial_read)["action"] == "partial"
+assert ds.guard_watch_decision(guard4, partial_read)["action"] == "apply"
+
+# --- guard clear paths: never stale-forever ---
+guard5 = ds.create_watch_guard()
+t0 = 1000000.0
+full_dec = ds.watch_roster_decision(
+    None, [["Jonas", "ZeROW", "MateB"], ["OppA", "OppB", "OppC"]],
+    "jonas", box_teams=True)
+assert ds.guard_watch_decision(guard5, full_dec, now=t0)["action"] == "apply"
+# confirming unchanged reads refresh staleness clock
+same = ds.watch_roster_decision(
+    full_dec["key"], full_dec["teams"], "jonas", box_teams=True)
+assert ds.guard_watch_decision(
+    guard5, same, now=t0 + 100)["action"] == "unchanged"
+# weaker read 100s after last confirmation: still held (not stale)
+partial_dec = ds.watch_roster_decision(
+    full_dec["key"], [["Jonas", "ZeROW"], ["OppA", "OppB", "OppC"]],
+    "jonas", box_teams=True)
+assert ds.guard_watch_decision(
+    guard5, partial_dec, now=t0 + 200)["action"] == "hold"
+# no confirming read past staleness bound: established expires,
+# next roster applies as new session without confirmation
+assert ds.guard_watch_decision(
+    guard5, partial_dec,
+    now=t0 + 100 + ds.WATCH_GUARD_STALE_SECONDS + 1)["action"] == "apply"
+# both boxes empty / all EMPTY: no-lobby clears
+guard6 = ds.create_watch_guard()
+ds.guard_watch_decision(guard6, full_dec, now=t0)
+empty_dec = ds.watch_roster_decision(
+    full_dec["key"], [[], []], "jonas", box_teams=True,
+    occupancy=[{"empty": 3, "ai": 0, "expected": 0}] * 2)
+assert empty_dec["action"] == "no-lobby", empty_dec
+assert ds.guard_watch_decision(
+    guard6, empty_dec, now=t0 + 10)["action"] == "stale"
+assert guard6["applied_teams"] is not None
+assert ds.guard_watch_decision(
+    guard6, empty_dec,
+    now=t0 + 10 + ds.WATCH_CLEAR_LAG_SECONDS)["action"] == "clear"
+assert guard6["applied_teams"] is None
+assert ds.guard_watch_decision(
+    guard6, partial_dec, now=t0 + 11)["action"] == "apply"
+# sustained unusable (lobby screen gone) clears after confirm reads
+guard7 = ds.create_watch_guard()
+ds.guard_watch_decision(guard7, full_dec, now=t0)
+unusable_dec = {"action": "unusable", "reason": "oversized",
+                "key": None, "teams": None, "names": ["X"] * 8}
+for _i in range(ds.WATCH_SHRINK_CONFIRM_READS):
+    last_unusable = ds.guard_watch_decision(
+        guard7, unusable_dec, now=t0 + 10)
+assert last_unusable["action"] == "stale"
+assert ds.guard_watch_decision(
+    guard7, unusable_dec,
+    now=t0 + 10 + ds.WATCH_CLEAR_LAG_SECONDS)["action"] == "clear"
+assert guard7["applied_teams"] is None
+assert ds.guard_watch_decision(
+    guard7, partial_dec, now=t0 + 11)["action"] == "apply"
+
+# fuzzy self, slots/races, hop history, feed cross-check
+assert ds.ocr_name_matches("Jona5", "Jonas")
+assert ds.ocr_name_matches("<CO19> Jonas", "jonas")
+assert not ds.ocr_name_matches("ZeROW", "Jonas")
+slots = ds.slots_from_box_texts([
+    "TFinch(Host) Random\nOlivrKlozoff Terran\n<TKKL>\nalm Terran",
+    "Jonas Protoss\n<CO19>\nDwilark Random\nEMPTY"])
+assert [(x["name"], x["state"], x["race"]) for x in slots[0]] == [
+    ("TFinch", "player", "random"),
+    ("OlivrKlozoff", "player", "terran"),
+    ("alm", "player", "terran")], slots
+assert [(x["name"], x["state"], x["race"]) for x in slots[1]] == [
+    ("Jonas", "player", "protoss"),
+    ("Dwilark", "player", "random"),
+    (None, "empty", None)], slots
+assert ds.slot_transition(
+    slots[1][2], {"name": "NewGuy", "state": "player",
+                  "race": "zerg"}) == "joined"
+assert ds.slot_transition(
+    slots[1][0], {"name": None, "state": "empty",
+                  "race": None}) == "left"
+hist = []
+t0 = 2000000000.0
+for i in range(12):
+    hist = ds.record_hop_history(
+        hist, {"teams": [["Jonas", f"Mate{i}"], [f"Opp{i}"]],
+               "verdict": f"v{i}"}, now=t0 + i)
+assert len(hist) == ds.HOP_HISTORY_CAP
+hist = ds.record_hop_history(
+    hist, {"teams": [["Opp11"], ["Jonas", "Mate11"]],
+           "verdict": "again"}, now=t0 + 20)
+assert hist[0]["verdict"] == "again" and hist[0]["visits"] == 2
+hist = ds.record_hop_history(
+    hist, {"teams": [["Jonas"], ["Fresh"]], "verdict": "new"},
+    now=t0 + ds.HOP_HISTORY_EXPIRE_SECONDS + 30)
+assert len(hist) == 1
+cc = ds.cross_check_feed_names(
+    [["Jona5", "XDwowXD"], ["Mogis", "RainWizard"]],
+    [["Jonas", "XDwowXD"], ["Mogis", "RainWizard"]])
+assert cc["corrections"] == 1 and cc["teams"][0][0] == "Jonas"
+assert ds.cross_check_feed_names(
+    [["Jona5"], ["Someone"]],
+    [["Jonas"], ["Other"]])["corrections"] == 0
 
 print("offline tests: ALL PASS")
 print("sample verdict:", v)

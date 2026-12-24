@@ -187,4 +187,307 @@ assert.deepStrictEqual(app.extractNamesFromOcr(
     [true]);
 }
 
+// --- early double-gas: game-log parsing, aggregation, flag
+{
+  const log = `<table>
+    <tr><td>00:19 gas 1 -50 <a href="/player/37518">Manwich</a></td></tr>
+    <tr><td>00:29 gas 1 +389 <a href="/player/197450">ColourfoLife</a></td></tr>
+    <tr><td>00:45 gas 2 +100 <a href="/player/197450">ColourfoLife</a></td></tr>
+    <tr><td>01:00 gas 3 +50 <a href="/player/197450">ColourfoLife</a></td></tr>
+    <tr><td>01:01 gas 4 +10 <a href="/player/197450">ColourfoLife</a></td></tr>
+    <tr><td>03:02 ← cannon destroyed</td></tr>
+    <tr><td>03:09 gas 1 +309 <a href="/player/141483">&lt;CO19&gt;&nbsp;Jonas</a></td></tr>
+    <tr><td>09:23 bunker destroyed →</td></tr></table>`;
+  assert.strictEqual(
+    app.parseGameLogEarlyGas(log, "197450", "ColourfoLife"), 3);
+  assert.strictEqual(
+    app.parseGameLogEarlyGas(log, "141483", "<CO19> Jonas"), 0);
+  assert.strictEqual(
+    app.parseGameLogEarlyGas(log, "999999", "Nobody"), null);
+  assert.strictEqual(app.parseGameLogEarlyGas(
+    "<table><tr><td>00:10 gas 1 +300 &lt;CLAN&gt; Greedy</td></tr>" +
+    "<tr><td>00:50 gas 2 +100 Greedy</td></tr></table>",
+    null, "Greedy"), 2);
+  assert.deepStrictEqual(app.parseGameIdsHtml(
+    '<a href="/game/111">a</a><a href="/game/222">b</a>' +
+    '<a href="/game/111">dup</a>'), ["111", "222"]);
+  assert.deepStrictEqual(app.earlyDoubleGasStats([2, 0, 3, null, 1]),
+    { early_double_gas_games: 2, early_gas_sampled_games: 4 });
+  const greedy = { found: true, rating: 4000, games: 500,
+    winrate: "50%", early_double_gas_games: 2,
+    early_gas_sampled_games: 15 };
+  assert.ok(app.playerFlags(greedy)
+    .includes("⛽ early double-gas ×2/15"));
+  assert.ok(!app.playerFlags({ ...greedy, early_double_gas_games: 1 })
+    .some((f) => f.includes("double-gas")));
+  assert.ok(!app.playerFlags({ found: true, rating: 4000, games: 500,
+    winrate: "50%" }).some((f) => f.includes("double-gas")));
+}
+// --- leave risk: parse, thresholds, teammate-only
+{
+  const prof = app.parseProfileHtml(
+    "other leaves 46 (30.9%) afk 7 (4.7%) region na");
+  assert.strictEqual(prof.leave_rate, 30.9);
+  assert.strictEqual(prof.afk_rate, 4.7);
+  const leaver = { found: true, rating: 4000, games: 149,
+    winrate: "50%", leave_rate: 30.9, afk_rate: 4.7 };
+  assert.ok(app.playerFlags(leaver, true)
+    .includes("⚠ leave risk (leaves 30.9%, afk 4.7%)"));
+  assert.ok(!app.playerFlags(leaver, false)
+    .some((f) => f.includes("leave risk")));
+  assert.strictEqual(app.leaveRisk(
+    { ...leaver, leave_rate: 2.5, afk_rate: 0 }), null);
+  assert.strictEqual(app.leaveRisk({ ...leaver, games: 20 }), null);
+  assert.strictEqual(app.leaveRisk({ games: 500 }), null);
+}
+// --- direct opponent + baseline
+{
+  const mine = [gp("Mate", 4000), gp("Jonas", 5818), gp("Mate2", 4000)];
+  const opp = [gp("OppA", 4000),
+    { ...gp("OppZ", 4500), main_commander: "zerg" }, gp("OppC", 4000)];
+  const d = app.directOpponent(mine, opp, "Jonas");
+  assert.strictEqual(d.name, "OppZ");
+  assert.strictEqual(d.race, "zerg");
+  const txt = app.directOpponentText(mine, opp, "Jonas");
+  assert.ok(txt.includes(
+    "🎯 Direct opponent: OppZ (zerg main, 4,500)"), txt);
+  assert.ok(txt.includes("~76% (35-11)"), txt);
+  const unknown = app.directOpponentText(mine,
+    [gp("OppA", 4000), gp("OppB", 4500), gp("OppC", 4000)], "Jonas");
+  assert.ok(unknown.includes("race unknown yet"), unknown);
+  assert.ok(!unknown.includes("baseline"), unknown);
+  assert.ok(app.verdict(mine, opp, "Jonas", true)
+    .includes("Direct opponent"));
+  assert.ok(!app.verdict(mine, opp, "Jonas", false)
+    .includes("Direct opponent"));
+  const lanes = app.laneMatchups(mine, opp, "Jonas");
+  assert.ok(lanes[1].is_direct && !lanes[0].is_direct);
+  assert.ok(app.laneText(lanes[1]).startsWith("🎯 "));
+}
+// --- watch regression guard
+{
+  const dec = (teams, prev = null) =>
+    app.watchRosterDecision(prev, teams, "jonas", true);
+  const full = [["Jonas", "ZeROW", "MateB"], ["OppA", "OppB", "OppC"]];
+  const partial = [["Jonas", "ZeROW"], ["OppA", "OppB", "OppC"]];
+  const guard = app.createWatchGuard();
+  const g1 = app.guardWatchDecision(guard, dec(full));
+  assert.strictEqual(g1.action, "apply");
+  assert.strictEqual(g1.names.length, 6);
+  const g2 = app.guardWatchDecision(guard, dec(partial, g1.key));
+  assert.strictEqual(g2.action, "hold");
+  assert.deepStrictEqual(g2.teams, full);
+  const g3 = app.guardWatchDecision(guard, dec(full, g1.key));
+  assert.strictEqual(g3.action, "unchanged");
+  for (let i = 0; i < app.WATCH_SHRINK_CONFIRM_READS - 1; i++) {
+    assert.strictEqual(
+      app.guardWatchDecision(guard, dec(partial, g1.key)).action,
+      "hold");
+  }
+  const g4 = app.guardWatchDecision(guard, dec(partial, g1.key));
+  assert.strictEqual(g4.action, "apply");
+  assert.strictEqual(g4.names.length, 5);
+  // growth + team switch apply immediately
+  const g5 = app.guardWatchDecision(guard, dec(full, g4.key));
+  assert.strictEqual(g5.action, "apply");
+  const switched = [["Jonas", "MateB", "OppA"], ["ZeROW", "OppB", "OppC"]];
+  const g6 = app.guardWatchDecision(guard, dec(switched, g5.key));
+  assert.strictEqual(g6.action, "apply");
+  assert.deepStrictEqual(g6.teams, switched);
+  // one-for-one degradation held; >=2 new names = lobby change
+  const degraded = [["Jonas", "MateB", "OppA"], ["XSF", "OppB", "OppC"]];
+  assert.strictEqual(
+    app.guardWatchDecision(guard, dec(degraded, g6.key)).action, "hold");
+  const newLobby = [["Jonas", "XDwowXD", "Xotag"],
+                    ["Mogis", "RainWizard", "BloodStorm"]];
+  const g8 = app.guardWatchDecision(guard, dec(newLobby, g6.key));
+  assert.strictEqual(g8.action, "apply");
+  // Jonas leaves: stale-lag keeps roster briefly (lobby hopping);
+  // re-entering within lag applies normally
+  const g9 = app.guardWatchDecision(guard,
+    dec([["XDwowXD", "Xotag"], ["Mogis", "RainWizard"]], g8.key));
+  assert.strictEqual(g9.action, "stale");
+  assert.strictEqual(g9.reason, "self-absent");
+  assert.deepStrictEqual(g9.teams, newLobby);
+  assert.strictEqual(app.guardWatchDecision(guard,
+    dec([["Jonas", "NewMate"], ["OppX", "OppY"]])).action, "apply");
+  // photo layout: EMPTY + (Host) before race word
+  assert.deepStrictEqual(app.teamsFromBoxTexts([
+    "Jonas\n<CO19>\nProtoss\nXDwowXD Protoss\nEMPTY",
+    "Mogis(Host) Random\nRainWizard Protoss\nBloodStorm Random"]),
+    [["<CO19> Jonas", "XDwowXD"],
+     ["Mogis", "RainWizard", "BloodStorm"]]);
+  assert.deepStrictEqual(app.teamsFromBoxTexts([
+    "XDwowXD Protoss\nXotag\n<DirekS>\nRandom\nEMPTY",
+    "Mogis(Host) Random\nRainWizard Protoss\nBloodStorm Random"])[0],
+    ["XDwowXD", "<DirekS> Xotag"]);
+}
+
+// --- EMPTY-slot occupancy trigger (Josh, Dec 23 2026)
+{
+  const occ = app.boxOccupancyFromTexts([
+    "Jonas Protoss\nXDwowXD Protoss\nEMPTY",
+    "Mogis(Host) Random\nRainWizard Protoss\nBloodStorm Random"]);
+  assert.deepStrictEqual(occ[0], { empty: 1, ai: 0, expected: 2 });
+  assert.deepStrictEqual(occ[1], { empty: 0, ai: 0, expected: 3 });
+  const occAi = app.boxOccupancyFromTexts(
+    ["Jonas\nMate\nElite A.I.", ""]);
+  assert.strictEqual(occAi[0].expected, 2);
+  assert.strictEqual(occAi[0].ai, 1);
+  const decOcc = (teams, occupancy, prev = null) =>
+    app.watchRosterDecision(prev, teams, "jonas", true, occupancy);
+  // 2 names + 1 EMPTY = complete, accepted at once
+  const guard2 = app.createWatchGuard();
+  const complete2 = decOcc(
+    [["Jonas", "XDwowXD"], ["Mogis", "RainWizard", "BloodStorm"]], occ);
+  assert.strictEqual(complete2.action, "apply");
+  assert.strictEqual(
+    app.guardWatchDecision(guard2, complete2).action, "apply");
+  // established 3, then 2 names + 0 EMPTY = incomplete, hold 3
+  const guard3 = app.createWatchGuard();
+  const fullOcc = [{ empty: 0, ai: 0, expected: 3 },
+                   { empty: 0, ai: 0, expected: 3 }];
+  const full3 = decOcc(
+    [["Jonas", "ZeROW", "MateB"], ["OppA", "OppB", "OppC"]], fullOcc);
+  assert.strictEqual(
+    app.guardWatchDecision(guard3, full3).action, "apply");
+  const partialRead = decOcc(
+    [["Jonas", "ZeROW"], ["OppA", "OppB", "OppC"]], fullOcc, full3.key);
+  assert.strictEqual(partialRead.action, "partial");
+  const held = app.guardWatchDecision(guard3, partialRead);
+  assert.strictEqual(held.action, "hold");
+  assert.strictEqual(held.names.length, 6);
+  // EMPTY appearing = genuine leave: complete read, confirmed
+  const leaveRead = decOcc(
+    [["Jonas", "ZeROW"], ["OppA", "OppB", "OppC"]],
+    [{ empty: 1, ai: 0, expected: 2 },
+     { empty: 0, ai: 0, expected: 3 }], full3.key);
+  assert.strictEqual(leaveRead.action, "apply");
+  // confirmation counts reads of the same roster cumulatively:
+  // the partial read already counted once, EMPTY appearing makes
+  // it complete, two more identical reads accept the removal
+  assert.strictEqual(
+    app.guardWatchDecision(guard3, leaveRead).action, "hold");
+  const accepted = app.guardWatchDecision(guard3, leaveRead);
+  assert.strictEqual(accepted.action, "apply");
+  assert.strictEqual(accepted.names.length, 5);
+  // partial, nothing established: held, confirmed reads apply
+  const guard4 = app.createWatchGuard();
+  for (let i = 0; i < app.WATCH_SHRINK_CONFIRM_READS - 1; i++) {
+    assert.strictEqual(
+      app.guardWatchDecision(guard4, partialRead).action, "partial");
+  }
+  assert.strictEqual(
+    app.guardWatchDecision(guard4, partialRead).action, "apply");
+}
+
+// --- guard clear paths: never stale-forever
+{
+  const dec = (teams, prev = null, occ = null) =>
+    app.watchRosterDecision(prev, teams, "jonas", true, occ);
+  const full = [["Jonas", "ZeROW", "MateB"], ["OppA", "OppB", "OppC"]];
+  const partial = [["Jonas", "ZeROW"], ["OppA", "OppB", "OppC"]];
+  const guard = app.createWatchGuard();
+  const t0 = 1000000000;
+  const fullDec = dec(full);
+  assert.strictEqual(
+    app.guardWatchDecision(guard, fullDec, t0).action, "apply");
+  const same = dec(full, fullDec.key);
+  assert.strictEqual(
+    app.guardWatchDecision(guard, same, t0 + 100000).action,
+    "unchanged");
+  const partialDec = dec(partial, fullDec.key);
+  assert.strictEqual(
+    app.guardWatchDecision(guard, partialDec, t0 + 200000).action,
+    "hold");
+  assert.strictEqual(app.guardWatchDecision(guard, partialDec,
+    t0 + 100000 + app.WATCH_GUARD_STALE_MS + 1).action, "apply");
+  // both boxes empty / all EMPTY clears
+  const guard6 = app.createWatchGuard();
+  app.guardWatchDecision(guard6, fullDec, t0);
+  const emptyDec = dec([[], []], fullDec.key,
+    [{ empty: 3, ai: 0, expected: 0 },
+     { empty: 3, ai: 0, expected: 0 }]);
+  assert.strictEqual(emptyDec.action, "no-lobby");
+  // all-EMPTY: stale during lag, clear after lag expires
+  assert.strictEqual(
+    app.guardWatchDecision(guard6, emptyDec, t0 + 10000).action,
+    "stale");
+  assert.ok(guard6.appliedTeams);
+  assert.strictEqual(app.guardWatchDecision(guard6, emptyDec,
+    t0 + 10000 + app.WATCH_CLEAR_LAG_MS).action, "clear");
+  assert.strictEqual(guard6.appliedTeams, null);
+  assert.strictEqual(
+    app.guardWatchDecision(guard6, partialDec, t0 + 11000).action,
+    "apply");
+  // sustained unusable clears
+  const guard7 = app.createWatchGuard();
+  app.guardWatchDecision(guard7, fullDec, t0);
+  const unusable = { action: "unusable", reason: "oversized",
+    key: null, teams: null, names: Array(8).fill("X") };
+  let lastUnusable;
+  for (let i = 0; i < app.WATCH_SHRINK_CONFIRM_READS; i++) {
+    lastUnusable = app.guardWatchDecision(guard7, unusable, t0 + 10000);
+  }
+  assert.strictEqual(lastUnusable.action, "stale");
+  assert.strictEqual(app.guardWatchDecision(guard7, unusable,
+    t0 + 10000 + app.WATCH_CLEAR_LAG_MS).action, "clear");
+  assert.strictEqual(guard7.appliedTeams, null);
+  assert.strictEqual(
+    app.guardWatchDecision(guard7, partialDec, t0 + 11000).action,
+    "apply");
+}
+
+// --- fuzzy self, slots/races, hop history, feed cross-check
+{
+  assert.ok(app.ocrNameMatches("Jona5", "Jonas"));
+  assert.ok(app.ocrNameMatches("<CO19> Jonas", "jonas"));
+  assert.ok(!app.ocrNameMatches("ZeROW", "Jonas"));
+  const slots = app.slotsFromBoxTexts([
+    "TFinch(Host) Random\nOlivrKlozoff Terran\n<TKKL>\nalm Terran",
+    "Jonas Protoss\n<CO19>\nDwilark Random\nEMPTY"]);
+  assert.deepStrictEqual(slots[0].map((x) => [x.name, x.state, x.race]),
+    [["TFinch", "player", "random"],
+     ["OlivrKlozoff", "player", "terran"],
+     ["alm", "player", "terran"]]);
+  assert.deepStrictEqual(slots[1].map((x) => [x.name, x.state, x.race]),
+    [["Jonas", "player", "protoss"],
+     ["Dwilark", "player", "random"],
+     [null, "empty", null]]);
+  assert.strictEqual(app.slotTransition(slots[1][2],
+    { name: "NewGuy", state: "player", race: "zerg" }), "joined");
+  assert.strictEqual(app.slotTransition(slots[1][0],
+    { name: null, state: "empty", race: null }), "left");
+  assert.strictEqual(app.slotTransition(slots[1][0],
+    { name: "Jona5", state: "player", race: "protoss" }), "same");
+  // hop history: cap, dedupe, expire
+  let hist = [];
+  const t0 = 2000000000;
+  for (let i = 0; i < 12; i++) {
+    hist = app.recordHopHistory(hist,
+      { teams: [["Jonas", "Mate" + i], ["Opp" + i]],
+        verdict: "v" + i }, t0 + i * 1000);
+  }
+  assert.strictEqual(hist.length, app.HOP_HISTORY_CAP);
+  hist = app.recordHopHistory(hist,
+    { teams: [["Opp11"], ["Jonas", "Mate11"]], verdict: "again" },
+    t0 + 20000);
+  assert.strictEqual(hist.length, app.HOP_HISTORY_CAP);
+  assert.strictEqual(hist[0].verdict, "again");
+  assert.strictEqual(hist[0].visits, 2);
+  hist = app.recordHopHistory(hist,
+    { teams: [["Jonas"], ["Fresh"]], verdict: "new" },
+    t0 + app.HOP_HISTORY_EXPIRE_MS + 30000);
+  assert.strictEqual(hist.length, 1);
+  // feed cross-check corrects OCR spelling only on strong match
+  const cc = app.crossCheckFeedNames(
+    [["Jona5", "XDwowXD"], ["Mogis", "RainWizard"]],
+    [["Jonas", "XDwowXD"], ["Mogis", "RainWizard"]]);
+  assert.strictEqual(cc.corrections, 1);
+  assert.strictEqual(cc.teams[0][0], "Jonas");
+  const cc2 = app.crossCheckFeedNames(
+    [["Jona5"], ["Someone"]], [["Jonas"], ["Other"]]);
+  assert.strictEqual(cc2.corrections, 0);
+}
+
 console.log("web offline tests: ALL PASS");

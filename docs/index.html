@@ -10,7 +10,7 @@
      version query users can get new HTML with stale JS/CSS for up to
      10 minutes (a button with no handler, etc.). Bump ?v= on BOTH
      asset references below on EVERY docs/ change. -->
-<link rel="stylesheet" href="style.css?v=20261223c">
+<link rel="stylesheet" href="style.css?v=20261223d">
 </head>
 <body>
 <header>
@@ -79,6 +79,9 @@
     <button id="screen-scan" type="button">📷 Scan my screen</button>
     <button id="ocr-region-set" type="button">🎯 Set OCR boxes</button>
     <button id="ocr-region-reset" type="button">↺ Reset OCR boxes</button>
+    <button id="ocr-debug" type="button" class="toggle off"
+            aria-pressed="false">🐛 OCR debug</button>
+    <pre id="ocr-debug-out" class="ocr-debug-out" hidden></pre>
     <p id="ocr-region-status" class="ocr-region-status" role="status"></p>
     <div id="ocr-region-panel" class="ocr-region-panel" hidden>
       <p class="hint"><strong>Two boxes, one per team panel.</strong>
@@ -118,6 +121,10 @@
     bar.</p>
   </section>
 
+  <details id="hop-history" class="hop-history" hidden>
+    <summary>🧭 Lobby hops this session (last 8)</summary>
+    <ul id="hop-history-list"></ul>
+  </details>
   <p id="verdict" class="verdict"></p>
   <p id="score" class="score"></p>
   <p id="lanes" class="lanes"></p>
@@ -230,6 +237,6 @@
   Stats can be incomplete or stale; use your own judgment in lobbies.</p>
 </footer>
 
-<script src="app.js?v=20261223c"></script>
+<script src="app.js?v=20261223d"></script>
 </body>
 </html>

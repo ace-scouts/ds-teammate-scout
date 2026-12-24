@@ -27,6 +27,22 @@ const LOBBY_POLL_SECONDS = 2;
 const LOBBY_POLL_MAX_SECONDS = 10;  // backoff cap when the feed errors
 const HISTORY_MAX_PLAYERS = 2000;
 const RECENT_WIN_SAMPLE = 20;
+const EARLY_GAS_SAMPLE = 15;        // recent games sampled for gas timing
+const EARLY_GAS_WINDOW_SECONDS = 60;
+const EARLY_GAS_MIN_GAMES = 2;      // flag only if >1 sampled game
+const LEAVE_RISK_MIN_RATE = 10;     // % of games left (ds-rating profile)
+const AFK_RISK_MIN_RATE = 3;        // % of games AFK (ds-rating profile)
+const LEAVE_RISK_MIN_GAMES = 50;    // don't flag tiny samples
+const ENRICHMENT_VERSION = 2;       // bump: old cache lacks gas/leave data
+// Josh's replay-derived direct-matchup baselines (Protoss, Dec 2026):
+// historical record vs the race directly across from him, shown as a
+// baseline only — not a prediction for any single lobby.
+const DIRECT_MATCHUP_BASELINES = {
+  terran: { wins: 51, losses: 7 },
+  protoss: { wins: 36, losses: 8 },
+  zerg: { wins: 35, losses: 11 },
+};
+const DIRECT_OPP_WEIGHT = 2;        // direct opponent counts double
 const DEFAULT_REGION_ID = 1;        // 1 = Americas/NA on sc2arcade
 const SELF_DS_NAME = "You";         // fallback; derived from BattleTag in UI
 const TEAMS_UNKNOWN_LABEL = "In game — teams unknown"; // parity with desktop
@@ -72,6 +88,11 @@ function cacheEntryFresh(entry, nowSeconds) {
   // in minutes. Error results are never fresh (and never stored):
   // a network/proxy failure is not evidence a player is unrated.
   if (!entry || typeof entry !== "object" || entry.error) return false;
+  // Positive entries from before the gas/leave enrichment existed
+  // lack those fields; treat as stale so they re-enrich once.
+  if (entry.found && (entry._enrich_v || 0) < ENRICHMENT_VERSION) {
+    return false;
+  }
   const now = nowSeconds ?? Date.now() / 1000;
   const ttl = entry.found ? CACHE_TTL : NEGATIVE_CACHE_TTL;
   return now - (entry._ts || 0) < ttl;
@@ -407,6 +428,60 @@ function parseGamesHtml(pageHtml) {
     .map((m) => m[1]);
   return recentWinStats(changes) || {};
 }
+function parseGameIdsHtml(pageHtml, limit = EARLY_GAS_SAMPLE) {
+  // Recent game ids from a /player/{id}/games page, newest first,
+  // deduped. Only /game/{id} links count.
+  const ids = [];
+  const seen = new Set();
+  for (const m of String(pageHtml || "").matchAll(/href="\/game\/(\d+)"/g)) {
+    if (!seen.has(m[1])) { seen.add(m[1]); ids.push(m[1]); }
+    if (ids.length >= limit) break;
+  }
+  return ids;
+}
+function parseGameLogEarlyGas(pageHtml, playerId, playerName) {
+  // Count this player's gas events at <=60s in one ds-rating game
+  // page. Returns the count, or null when the player can't be
+  // identified on the page (that game then counts for nothing —
+  // never guessed). Identification is by ds-rating player id link
+  // (exact), falling back to clan-stripped actor name in the log.
+  const html = String(pageHtml || "");
+  const wantedId = playerId === null || playerId === undefined
+    ? null : String(playerId);
+  const wantedName = stripClan(playerName || "").toLowerCase();
+  let identified = wantedId !== null &&
+    html.includes(`href="/player/${wantedId}"`);
+  let earlyGas = 0;
+  for (const row of html.split(/<tr[\s>]/i).slice(1)) {
+    const text = htmlToText(row.split(/<\/tr>/i)[0]).trim();
+    const m = /^(\d+):(\d{2}) gas \d+ [+-]?\d+ (.+)$/.exec(text);
+    if (!m) continue;
+    const seconds = parseInt(m[1], 10) * 60 + parseInt(m[2], 10);
+    const actor = m[3].trim();
+    const idMatch = /href="\/player\/(\d+)"/.exec(row);
+    const actorId = idMatch ? idMatch[1] : null;
+    const isPlayer = (wantedId !== null && actorId === wantedId) ||
+      (actorId === null && wantedName &&
+       stripClan(actor).toLowerCase() === wantedName);
+    if (isPlayer) {
+      identified = true;
+      if (seconds <= EARLY_GAS_WINDOW_SECONDS) earlyGas++;
+    }
+  }
+  return identified ? earlyGas : null;
+}
+function earlyDoubleGasStats(perGameCounts) {
+  // perGameCounts: early-gas count per sampled game, null = game
+  // not counted (unidentified/failed). Flag threshold is applied
+  // by playerFlags: strictly more than one double-gas game.
+  const sampled = perGameCounts.filter((c) => c !== null &&
+    c !== undefined);
+  return {
+    early_double_gas_games:
+      sampled.filter((c) => c >= 2).length,
+    early_gas_sampled_games: sampled.length,
+  };
+}
 function parseProfileHtml(pageHtml) {
   const text = htmlToText(pageHtml);
   const info = {};
@@ -420,13 +495,25 @@ function parseProfileHtml(pageHtml) {
     /\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} ([+-]\d+)/g)]
     .map((x) => parseInt(x[1], 10));
   if (changes.length) info.recent_changes = changes.slice(0, 5);
+  // "other leaves 50 (2.5%) afk 0" / "afk 7 (4.7%)" — leave/AFK
+  // history for the teammate leave-risk flag. Absent = unknown.
+  m = /other leaves (\d+) \(([\d.]+)%\) afk (\d+)(?: \(([\d.]+)%\))?/
+    .exec(text);
+  if (m) {
+    info.leaves = parseInt(m[1], 10);
+    info.leave_rate = parseFloat(m[2]);
+    info.afk = parseInt(m[3], 10);
+    info.afk_rate = m[4] !== undefined ? parseFloat(m[4]) : 0;
+  }
   m = /region (\w+)/.exec(text);
   if (m) info.region = m[1];
   return info;
 }
-function mergeEnrichment(result, profile, games) {
+function mergeEnrichment(result, profile, games, gasStats = null) {
   // Search data wins where present; profile fills gaps + main/form;
-  // games page adds Recent W%. Returns new dict, stage='full'.
+  // games page adds Recent W%; gasStats adds early double-gas counts
+  // (null = unknown, fields stay absent so no flag is shown).
+  // Returns new dict, stage='full'.
   const merged = { ...result };
   for (const [k, v] of Object.entries(profile || {})) {
     if (merged[k] === null || merged[k] === undefined || merged[k] === "") {
@@ -436,8 +523,14 @@ function mergeEnrichment(result, profile, games) {
   if (profile !== null && profile !== undefined) {
     merged.main_commander = profile.main_commander ?? null;
     merged.recent_changes = profile.recent_changes ?? null;
+    merged.leaves = profile.leaves ?? null;
+    merged.leave_rate = profile.leave_rate ?? null;
+    merged.afk = profile.afk ?? null;
+    merged.afk_rate = profile.afk_rate ?? null;
   }
   Object.assign(merged, games || {});
+  if (gasStats) Object.assign(merged, gasStats);
+  merged._enrich_v = ENRICHMENT_VERSION;
   merged.stage = "full";
   return merged;
 }
@@ -758,6 +851,17 @@ const WATCH_SIGNATURE_W = 160;        // downscaled signature size
 const WATCH_SIGNATURE_H = 90;
 const WATCH_CHANGE_RATIO = 0.001;     // >0.1% of samples strongly
                                       // changed = worth an OCR
+const WATCH_SHRINK_CONFIRM_READS = 3; // identical weaker reads needed
+                                      // before a roster may shrink /
+                                      // lose an established name
+const WATCH_PENDING_FORCE_OCR_MS = 5000; // re-OCR cadence while a
+                                      // weaker read awaits confirmation
+const WATCH_CLEAR_LAG_MS = 60000;     // roster kept, marked stale,
+                                      // this long after lobby gone
+                                      // (lobby-hopping review window)
+const WATCH_GUARD_STALE_MS = 120000;  // established roster expires
+                                      // with no confirming read this
+                                      // long (never stale-forever)
 /* OCR bounding boxes: TWO boxes, one per team panel, OCR'd
  * separately — box identity IS the team assignment, re-derived on
  * every read (players can switch teams; the host controls lobby
@@ -912,17 +1016,152 @@ function frameChanged(a, b, ratio = WATCH_CHANGE_RATIO) {
   // err toward OCRing (a name appearing is a small pixel change).
   return frameChangeRatio(a, b) > ratio;
 }
+
+function normalizeOcrName(name) {
+  return stripClan(String(name || "")).toLowerCase()
+    .replace(/[^a-z0-9]/g, "");
+}
+function editDistance(a, b) {
+  const dp = Array.from({ length: a.length + 1 },
+    (_, i) => [i, ...Array(b.length).fill(0)]);
+  for (let j = 0; j <= b.length; j++) dp[0][j] = j;
+  for (let i = 1; i <= a.length; i++) {
+    for (let j = 1; j <= b.length; j++) {
+      dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1,
+        dp[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    }
+  }
+  return dp[a.length][b.length];
+}
+function ocrNameMatches(name, target) {
+  // Exact normalized match, or one OCR character off for names of
+  // 4+ chars (Jonas read as Jona5/Jonax must still be recognized
+  // as self, or watch rejects the whole lobby).
+  const a = normalizeOcrName(name), b = normalizeOcrName(target);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  return b.length >= 4 && Math.abs(a.length - b.length) <= 1 &&
+    editDistance(a, b) <= 1;
+}
+function slotsFromBoxText(text) {
+  // Slot-based roster: exactly the box's slot rows in order, each
+  // {name, state: player|empty|ai|unknown, race}. Race is the
+  // dropdown word on the name row (Protoss/Terran/Zerg/Random).
+  // Name changes happen within a slot; a stale name from another
+  // lobby has no slot to live in.
+  const slots = [];
+  for (const rawLine of String(text || "").split(/\r?\n/)) {
+    if (slots.length >= 3) break;
+    let line = rawLine.trim()
+      .replace(/\(\s*host\s*\)/gi, " ")
+      .replace(/\(\s*pending\.+\s*\)/gi, " ")
+      .replace(/\s+/g, " ").trim();
+    if (!line) continue;
+    if (/^empty\b/i.test(line)) {
+      slots.push({ name: null, state: "empty", race: null });
+      continue;
+    }
+    if (/\b(a\.?i\.?|computer)\b/i.test(line) &&
+        !/^[A-Za-z][A-Za-z0-9_]{2,}\s+(protoss|terran|zerg|random)$/i
+          .test(line)) {
+      slots.push({ name: null, state: "ai", race: null });
+      continue;
+    }
+    const raceMatch = /\b(protoss|terran|zerg|random)\s*$/i.exec(line);
+    const race = raceMatch ? raceMatch[1].toLowerCase() : null;
+    const names = extractOcrGroups(line).flat();
+    if (names.length) {
+      slots.push({ name: names[0], state: "player", race });
+    }
+    // Unparseable lines (headers, clan second lines, chrome) are
+    // not slots; occupancy/partial logic covers missed names.
+  }
+  while (slots.length < 3) {
+    slots.push({ name: null, state: "unknown", race: null });
+  }
+  return slots;
+}
+function slotsFromBoxTexts(texts) {
+  return [slotsFromBoxText(texts && texts[0]),
+          slotsFromBoxText(texts && texts[1])];
+}
+function teamsFromSlots(slotTeams) {
+  return slotTeams.map((slots) => slots
+    .filter((s) => s.state === "player" && s.name)
+    .map((s) => s.name));
+}
+function slotTransition(prevSlot, nextSlot) {
+  // Classify one slot's change between reads.
+  if (!prevSlot || prevSlot.state === "unknown") return "filled";
+  if (nextSlot.state === "unknown") return "unknown";
+  if (prevSlot.state === "player" && nextSlot.state === "empty") {
+    return "left";
+  }
+  if (prevSlot.state === "empty" && nextSlot.state === "player") {
+    return "joined";
+  }
+  if (prevSlot.state === "player" && nextSlot.state === "player") {
+    return ocrNameMatches(prevSlot.name, nextSlot.name)
+      ? "same" : "replaced";
+  }
+  return prevSlot.state === nextSlot.state ? "same" : "changed";
+}
+function lobbyFingerprint(teams) {
+  // Order-insensitive identity of a lobby's player set.
+  return (teams || []).flat()
+    .map((n) => normalizeOcrName(n)).filter(Boolean)
+    .sort().join(",");
+}
+const HOP_HISTORY_CAP = 8;
+const HOP_HISTORY_EXPIRE_MS = 10 * 60 * 1000; // lobbies churn fast;
+                                      // countdown auto-starts at 6/6
+function recordHopHistory(history, entry, nowMs = Date.now()) {
+  // Bounded, deduped by fingerprint (revisit updates in place),
+  // expired entries dropped. Newest first, cap HOP_HISTORY_CAP.
+  const fp = entry.fingerprint || lobbyFingerprint(entry.teams);
+  const kept = (history || []).filter((h) =>
+    h.fingerprint !== fp &&
+    nowMs - (h.lastSeenAt || h.firstSeenAt || 0) <
+      HOP_HISTORY_EXPIRE_MS);
+  const prior = (history || []).find((h) => h.fingerprint === fp);
+  const merged = { ...prior, ...entry, fingerprint: fp,
+    firstSeenAt: prior ? prior.firstSeenAt : nowMs,
+    lastSeenAt: nowMs,
+    visits: (prior ? prior.visits || 1 : 0) + (entry.live ? 0 : 1) };
+  if (!prior) merged.visits = 1;
+  return [merged, ...kept].slice(0, HOP_HISTORY_CAP);
+}
+function crossCheckFeedNames(teams, feedTeams) {
+  // Feed exact names confirm/correct OCR: when the feed roster
+  // substantially matches the watch roster (>=3 fuzzy matches),
+  // replace OCR spellings with feed spellings. Otherwise no-op.
+  const feedNames = (feedTeams || []).flat()
+    .map((n) => Array.isArray(n) ? n[0] : n).filter(Boolean);
+  if (!feedNames.length) return { teams, corrections: 0 };
+  let matches = 0;
+  const corrected = (teams || []).map((team) => team.map((name) => {
+    const hit = feedNames.find((f) => ocrNameMatches(name, f));
+    if (hit) { matches++; return hit; }
+    return name;
+  }));
+  if (matches < 3) return { teams, corrections: 0 };
+  let corrections = 0;
+  corrected.forEach((team, i) => team.forEach((name, j) => {
+    if (name !== teams[i][j]) corrections++;
+  }));
+  return { teams: corrected, corrections };
+}
 function orientOcrTeams(teams, selfName) {
   // [blockA, blockB] -> [Your team, Opponents]: the block containing
   // your name is yours. If your name wasn't read, first block is
   // assumed yours (fixable in the manual box).
-  const self = String(selfName || "").toLowerCase();
   const inBlock = (block) => block.some(
-    (n) => stripClan(n).toLowerCase() === self);
-  return self && inBlock(teams[1]) && !inBlock(teams[0])
+    (n) => ocrNameMatches(n, selfName));
+  return selfName && inBlock(teams[1]) && !inBlock(teams[0])
     ? [teams[1], teams[0]] : teams;
 }
-function watchRosterDecision(prevKey, groups, selfName, boxTeams = false) {
+function watchRosterDecision(prevKey, groups, selfName, boxTeams = false,
+                             occupancy = null, slotTeams = null) {
   // What one watch-mode OCR result should do. Pure: prevKey is the
   // key of the last applied roster (null if none), groups is
   // extractOcrGroups output, selfName the user's bare name.
@@ -949,7 +1188,7 @@ function watchRosterDecision(prevKey, groups, selfName, boxTeams = false) {
     const names = blocks.flat().slice(0, 12);
     const self = String(selfName || "").toLowerCase();
     const hasSelf = (block) => Boolean(self) && block.some(
-      (n) => stripClan(n).toLowerCase() === self);
+      (n) => ocrNameMatches(n, selfName));
     if (blocks.some((b) => b.length > 3)) {
       return { action: "unusable", reason: "oversized",
                key: null, teams: null, names };
@@ -963,17 +1202,31 @@ function watchRosterDecision(prevKey, groups, selfName, boxTeams = false) {
       return { action: "no-lobby", reason: null,
                key: null, teams: null, names };
     }
-    const teams = orientOcrTeams(blocks, self);
+    const teams = orientOcrTeams(blocks, selfName);
+    const orientedSlots = slotTeams
+      ? (teams[0] === blocks[1] ? [slotTeams[1], slotTeams[0]]
+         : slotTeams)
+      : null;
     const key = teams.map((block) => block.map(
       (n) => stripClan(n).toLowerCase()).join(",")).join("|");
+    // EMPTY-slot ground truth: fewer names than expected in a box
+    // = incomplete read (missed/clipped name), not a smaller team.
+    // The guard holds the established roster and re-OCRs sooner;
+    // identical partial reads confirm eventually (name truly
+    // unreadable / slot truly occupied by an unparsed label).
+    if (occupancy && key !== prevKey && blocks.some(
+        (b, i) => occupancy[i] && b.length < occupancy[i].expected)) {
+      return { action: "partial", reason: "incomplete-box",
+               key, teams, names, occupancy, slots: orientedSlots };
+    }
     return { action: key === prevKey ? "unchanged" : "apply",
-             reason: null, key, teams, names };
+             reason: null, key, teams, names, slots: orientedSlots };
   }
   const clean = (groups || []).filter((g) => g && g.length);
   const names = clean.flat().slice(0, 12);
   const self = String(selfName || "").toLowerCase();
   const hasSelf = (block) => Boolean(self) && block.some(
-    (n) => stripClan(n).toLowerCase() === self);
+    (n) => ocrNameMatches(n, selfName));
   let teams = null;
   if (clean.length >= 2) {
     const blocks = [clean[clean.length - 2], clean[clean.length - 1]];
@@ -985,7 +1238,7 @@ function watchRosterDecision(prevKey, groups, selfName, boxTeams = false) {
       return { action: "unusable", reason: "oversized",
                key: null, teams: null, names };
     }
-    teams = orientOcrTeams(blocks, self);
+    teams = orientOcrTeams(blocks, selfName);
   } else if (clean.length === 1) {
     const group = clean[0];
     if (hasSelf(group) && group.length >= 2 && group.length <= 3) {
@@ -1014,6 +1267,176 @@ function watchRosterDecision(prevKey, groups, selfName, boxTeams = false) {
     action: key === prevKey ? "unchanged" : "apply",
     reason: null, key, teams, names,
   };
+}
+function createWatchGuard() {
+  return { appliedTeams: null, appliedKey: null, appliedAt: null,
+           appliedSlots: null, staleSince: null,
+           pendingKey: null, pendingCount: 0, unusableCount: 0 };
+}
+function guardWatchDecision(guard, decision, nowMs = Date.now()) {
+  // Regression guard (Josh, Dec 23 2026: static full lobby, watch
+  // re-OCR'd and the roster shrank). OCR reads vary; an established
+  // roster must not be overwritten by one weaker read.
+  //  - Growth (superset of established names) and same-set changes
+  //    (team switches, reorders) apply immediately.
+  //  - A read that loses an established name — shrink, removal, or
+  //    a name degrading into a different read — must repeat
+  //    identically WATCH_SHRINK_CONFIRM_READS times before it
+  //    applies. Until then: action "hold", established roster kept.
+  //    Genuine leaves/switches still register, a few seconds later
+  //    (caller re-OCRs faster while pending).
+  //  - no-lobby passes through and ends the session (you left /
+  //    game starting / menu): established roster clears so the
+  //    next lobby isn't held against this one, matching the
+  //    caller's session handling. Game-start detection still
+  //    sees the no-lobby read itself.
+  //  - unusable passes through; sustained unusable reads (lobby
+  //    screen gone / panels unreadable) clear the established
+  //    roster after WATCH_SHRINK_CONFIRM_READS.
+  //  - Staleness: an established roster with no confirming
+  //    (unchanged/apply) read for WATCH_GUARD_STALE_MS expires;
+  //    the next roster applies as a new session. Confirming
+  //    reads refresh the clock, so a static lobby never expires
+  //    while watch is actually reading it. Game-start auto-off
+  //    and watch stop discard the guard entirely (caller).
+  //  - A read with >=2 names that weren't established is a
+  //    genuine lobby change, not OCR degradation: applies at once
+  //    even though established names are gone. One-for-one
+  //    replacement still confirms (that's the ZeROW->XSF shape).
+  const clearGuard = () => {
+    guard.appliedTeams = null;
+    guard.appliedKey = null;
+    guard.appliedAt = null;
+    guard.appliedSlots = null;
+    guard.staleSince = null;
+    guard.pendingKey = null;
+    guard.pendingCount = 0;
+    guard.unusableCount = 0;
+  };
+  const staleOrClear = (decision) => {
+    // Clear lag (Josh, Dec 23 2026): lobby-hopping to see who is
+    // playing without triggering the start countdown. Keep the
+    // roster, visibly stale, for WATCH_CLEAR_LAG_MS after the
+    // lobby disappears, then clear. Re-entering a lobby within
+    // the lag updates normally (apply path clears staleSince).
+    // Game-start auto-off discards the guard immediately and
+    // overrides the lag.
+    if (!guard.appliedTeams) { clearGuard(); return decision; }
+    if (guard.staleSince === null || guard.staleSince === undefined) {
+      guard.staleSince = nowMs;
+    }
+    if (nowMs - guard.staleSince >= WATCH_CLEAR_LAG_MS) {
+      clearGuard();
+      return { ...decision, action: "clear", reason: "lag-expired" };
+    }
+    return { action: "stale", reason: decision.reason || null,
+             key: guard.appliedKey, teams: guard.appliedTeams,
+             slots: guard.appliedSlots,
+             names: guard.appliedTeams.flat(),
+             readNames: decision.names || [],
+             staleSince: guard.staleSince,
+             clearAt: guard.staleSince + WATCH_CLEAR_LAG_MS };
+  };
+  if (!decision || decision.action === "no-lobby") {
+    // Both boxes empty / all EMPTY, self-absent (you hopped out,
+    // menu, game starting): stale-lag, then clear.
+    return staleOrClear(decision ||
+      { action: "no-lobby", reason: null, names: [] });
+  }
+  if (decision.action === "unusable") {
+    guard.pendingKey = null;
+    guard.pendingCount = 0;
+    guard.unusableCount = (guard.unusableCount || 0) + 1;
+    if (guard.unusableCount >= WATCH_SHRINK_CONFIRM_READS) {
+      return staleOrClear(decision);
+    }
+    return decision;
+  }
+  guard.unusableCount = 0;
+  guard.staleSince = null; // back in a lobby: lag cancelled
+  if (decision.action === "unchanged") {
+    guard.pendingKey = null;
+    guard.pendingCount = 0;
+    guard.appliedAt = nowMs; // confirming read refreshes staleness
+    return decision;
+  }
+  if (guard.appliedTeams && guard.appliedAt !== null &&
+      guard.appliedAt !== undefined &&
+      nowMs - guard.appliedAt > WATCH_GUARD_STALE_MS) {
+    clearGuard(); // stale established roster: new session
+  }
+  if (decision.action === "partial") {
+    // Incomplete box read (names < 3 - EMPTY - A.I.): never apply
+    // on first sight. Identical partial reads confirm after
+    // WATCH_SHRINK_CONFIRM_READS (then it is the best available
+    // roster); until then hold established, or report partial
+    // with nothing applied yet.
+    if (guard.pendingKey === decision.key) guard.pendingCount++;
+    else { guard.pendingKey = decision.key; guard.pendingCount = 1; }
+    if (guard.pendingCount >= WATCH_SHRINK_CONFIRM_READS) {
+      guard.appliedTeams = decision.teams;
+      guard.appliedKey = decision.key;
+      guard.appliedAt = nowMs;
+      guard.appliedSlots = decision.slots || null;
+      guard.pendingKey = null;
+      guard.pendingCount = 0;
+      return { ...decision, action: "apply", reason: null };
+    }
+    if (guard.appliedTeams) {
+      return { action: "hold", reason: "incomplete-box",
+               key: guard.appliedKey, teams: guard.appliedTeams,
+               names: guard.appliedTeams.flat(),
+               pendingKey: guard.pendingKey,
+               pendingCount: guard.pendingCount,
+               slots: guard.appliedSlots,
+               readNames: decision.names };
+    }
+    return { ...decision, pendingCount: guard.pendingCount };
+  }
+  // decision.action === "apply"
+  const nameSet = (teams) => new Set((teams || []).flat().map(
+    (n) => stripClan(n).toLowerCase()));
+  const applied = guard.appliedTeams;
+  if (!applied) {
+    guard.appliedTeams = decision.teams;
+    guard.appliedKey = decision.key;
+    guard.appliedAt = nowMs;
+    guard.appliedSlots = decision.slots || null;
+    guard.pendingKey = null;
+    guard.pendingCount = 0;
+    return decision;
+  }
+  const appliedNames = nameSet(applied);
+  const newNames = nameSet(decision.teams);
+  const losesName = [...appliedNames].some((n) => !newNames.has(n));
+  const gainedNames = [...newNames].filter(
+    (n) => !appliedNames.has(n)).length;
+  if (!losesName || gainedNames >= 2) {
+    guard.appliedTeams = decision.teams;
+    guard.appliedKey = decision.key;
+    guard.appliedAt = nowMs;
+    guard.appliedSlots = decision.slots || null;
+    guard.pendingKey = null;
+    guard.pendingCount = 0;
+    return decision;
+  }
+  if (guard.pendingKey === decision.key) guard.pendingCount++;
+  else { guard.pendingKey = decision.key; guard.pendingCount = 1; }
+  if (guard.pendingCount >= WATCH_SHRINK_CONFIRM_READS) {
+    guard.appliedTeams = decision.teams;
+    guard.appliedKey = decision.key;
+    guard.appliedAt = nowMs;
+    guard.appliedSlots = decision.slots || null;
+    guard.pendingKey = null;
+    guard.pendingCount = 0;
+    return decision;
+  }
+  return { action: "hold", reason: "regression-guard",
+           key: guard.appliedKey, teams: guard.appliedTeams,
+           names: guard.appliedTeams.flat(),
+           pendingKey: guard.pendingKey,
+           pendingCount: guard.pendingCount,
+           readNames: decision.names };
 }
 function feedShouldYieldToWatch(watchActive, watchHasRoster) {
   // Precedence: a live watch roster is instant and supersedes the
@@ -1177,11 +1600,13 @@ function extractOcrGroups(text) {
       pendingClanFor = null;
       continue;
     }
-    line = line.replace(/\s*\(\s*host\s*\)\s*$/i, "");
+    // Host marker anywhere: "Mogis(Host) Random" (photo Dec 23).
+    line = line.replace(/\s*\(\s*host\s*\)/i, "");
     // "Name (Pending..)" — a joining player; without this strip the
     // whole line fails the name pattern and the player vanishes.
-    line = line.replace(/\s*\(\s*pending\.*\s*\)\s*$/i, "")
-               .replace(/\s+pending\.+\s*$/i, "");
+    line = line.replace(/\s*\(\s*pending\.*\s*\)/i, "")
+               .replace(/\s+pending\.+\s*$/i, "")
+               .replace(/\s+/g, " ").trim();
     let added = null;
     for (const bm of line.matchAll(/([A-Za-z][A-Za-z0-9_]{2,})#\d{3,}/g)) {
       added = add(bm[1]);
@@ -1232,6 +1657,25 @@ function teamsFromBoxTexts(texts) {
   return [namesFromBoxText(texts && texts[0]),
           namesFromBoxText(texts && texts[1])];
 }
+function boxOccupancyFromTexts(texts) {
+  // EMPTY / A.I. slot counts per team box (Josh's idea, Dec 23
+  // 2026): structural ground truth for occupancy. A 3-slot box
+  // with 1 EMPTY expects 2 players; 2 names + 0 EMPTY means a
+  // name was missed (clipped slot / OCR drop), not a 2-player
+  // team. Returns [{empty, ai, expected}, ...] per box.
+  return [0, 1].map((i) => {
+    const text = String((texts && texts[i]) || "");
+    let empty = 0, ai = 0;
+    for (const rawLine of text.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (/^empty\b/i.test(line)) empty++;
+      else if (/\b(a\.?i\.?|computer)\b/i.test(line)) ai++;
+    }
+    empty = Math.min(empty, 3);
+    ai = Math.min(ai, 3 - empty);
+    return { empty, ai, expected: 3 - empty - ai };
+  });
+}
 
 // ---------------------------------------------------------------- colors/flags
 function playerColor(p) {
@@ -1258,7 +1702,19 @@ function playerColor(p) {
   if (recent !== null && recent <= 30 && winrate < 50) return "red";
   return "yellow";
 }
-function playerFlags(p) {
+function leaveRisk(p) {
+  // High leave/AFK history from the ds-rating profile, or null when
+  // unknown / below threshold / too few games to judge. Thresholds:
+  // leaves >=10% of games or AFK >=3% (Jonas himself: 2.5% / 0%).
+  if ((p.games || 0) < LEAVE_RISK_MIN_GAMES) return null;
+  const leaveRate = p.leave_rate ?? null;
+  const afkRate = p.afk_rate ?? null;
+  if (leaveRate === null && afkRate === null) return null;
+  if ((leaveRate ?? 0) < LEAVE_RISK_MIN_RATE &&
+      (afkRate ?? 0) < AFK_RISK_MIN_RATE) return null;
+  return { leave_rate: leaveRate, afk_rate: afkRate };
+}
+function playerFlags(p, isTeammate = false) {
   const flags = [];
   if (p.banned) flags.push("⛔ BANNED");
   const arcadeGames = p.arcade_ds_games;
@@ -1287,12 +1743,80 @@ function playerFlags(p) {
       p.recent_win_pct <= 30) {
     flags.push("⚠ cold streak");
   }
+  // Early double-gas: built gas twice inside 60s in >1 sampled
+  // recent game. Standard play is first gas when the enemy defense
+  // building falls; double-gassing at the start is greedy and
+  // punishable. Unknown (fields absent) shows nothing.
+  if ((p.early_double_gas_games || 0) >= EARLY_GAS_MIN_GAMES) {
+    flags.push(`⛽ early double-gas ×${p.early_double_gas_games}/` +
+      `${p.early_gas_sampled_games}`);
+  }
+  if (isTeammate) {
+    const risk = leaveRisk(p);
+    if (risk) {
+      const bits = [];
+      if (risk.leave_rate !== null) {
+        bits.push(`leaves ${risk.leave_rate}%`);
+      }
+      if (risk.afk_rate !== null && risk.afk_rate > 0) {
+        bits.push(`afk ${risk.afk_rate}%`);
+      }
+      flags.push(`⚠ leave risk (${bits.join(", ")})`);
+    }
+  }
   if (p.ambiguous) flags.push("⚠ ambiguous match — double-click to pick");
   return flags;
 }
 
 // ---------------------------------------------------------------- verdict
-function verdict(myTeam, oppTeam, selfName = SELF_DS_NAME) {
+function selfIndex(myTeam, selfName = SELF_DS_NAME) {
+  const i = myTeam.findIndex((p) =>
+    stripClan(p.name || p.query || "").toLowerCase() ===
+    selfName.toLowerCase());
+  return i >= 0 ? i : null;
+}
+function directOpponent(myTeam, oppTeam, selfName = SELF_DS_NAME) {
+  // The opponent in your slot (slot order = lane order), or null
+  // when you aren't in the roster or that slot is empty. Race is
+  // the ds-rating main race/commander — the lobby's selected race
+  // isn't in the feed, so this is their main, labeled as such.
+  const i = selfIndex(myTeam, selfName);
+  if (i === null || i >= oppTeam.length) return null;
+  const opp = oppTeam[i];
+  const main = (opp.main_commander || "").toLowerCase();
+  const selected = (opp.slot_race || "").toLowerCase();
+  const race = ["terran", "zerg", "protoss"].includes(selected)
+    ? selected
+    : ["terran", "zerg", "protoss"].includes(main) ? main : null;
+  return { index: i, player: opp,
+           name: stripClan(opp.name || opp.query || "?"),
+           race, selectedRace: selected || null,
+           raceIsSelected: Boolean(selected &&
+             ["terran", "zerg", "protoss"].includes(selected)),
+           main: opp.main_commander || null,
+           rating: opp.rating ?? null,
+           baseline: race ? DIRECT_MATCHUP_BASELINES[race] : null };
+}
+function directOpponentText(myTeam, oppTeam, selfName = SELF_DS_NAME) {
+  const d = directOpponent(myTeam, oppTeam, selfName);
+  if (!d) return "";
+  const racePart = d.selectedRace === "random"
+    ? "random (selected in lobby)"
+    : d.race ? (d.raceIsSelected
+        ? `${d.race} (selected in lobby)` : `${d.race} main`)
+    : d.main ? `main ${d.main}` : "race unknown yet";
+  const ratingPart = d.rating !== null ? `, ${fmtInt(d.rating)}` : "";
+  let text = `🎯 Direct opponent: ${d.name} (${racePart}${ratingPart}).`;
+  if (d.baseline) {
+    const { wins, losses } = d.baseline;
+    const pctBase = Math.round(100 * wins / (wins + losses));
+    text += ` Your historical direct-${d.race} baseline ~${pctBase}%` +
+      ` (${wins}-${losses}) — baseline, not a guarantee.`;
+  }
+  return text;
+}
+function verdict(myTeam, oppTeam, selfName = SELF_DS_NAME,
+                 directKnown = false) {
   const avg = (players, excludeSelf = false) => {
     const vals = players
       .filter((p) => p.rating !== null && p.rating !== undefined &&
@@ -1302,7 +1826,19 @@ function verdict(myTeam, oppTeam, selfName = SELF_DS_NAME) {
     return vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : null;
   };
   const mine = avg(myTeam, true);
-  const theirs = avg(oppTeam);
+  // Direct opponent counts double in the opponent average when
+  // slot order is known: your build/matchup is decided across
+  // from you, so that rating matters most.
+  const direct = directKnown
+    ? directOpponent(myTeam, oppTeam, selfName) : null;
+  let theirs = avg(oppTeam);
+  if (direct && direct.rating !== null) {
+    const rated = oppTeam.filter(
+      (p) => p.rating !== null && p.rating !== undefined);
+    const weightSum = rated.length - 1 + DIRECT_OPP_WEIGHT;
+    theirs = (rated.reduce((a, p) => a + p.rating, 0) +
+      (DIRECT_OPP_WEIGHT - 1) * direct.rating) / weightSum;
+  }
   const bannedNames = (players, excludeSelf = false) => players
     .filter((p) => p.banned &&
       !(excludeSelf &&
@@ -1328,11 +1864,13 @@ function verdict(myTeam, oppTeam, selfName = SELF_DS_NAME) {
     const noRatings = selfRated
       ? "Only your rating found so far — can't judge this lobby yet."
       : "No ratings found yet — can't judge this lobby.";
+    const directText = directKnown
+      ? directOpponentText(myTeam, oppTeam, selfName) : "";
     if (prefix || suffix) {
       return (prefix + noRatings.replace(/ — can't judge.*$/, "."))
-        .trim() + suffix;
+        .trim() + (directText ? ` ${directText}` : "") + suffix;
     }
-    return noRatings;
+    return noRatings + (directText ? ` ${directText}` : "");
   }
   const parts = [];
   if (mine !== null) parts.push(`your teammates avg ${fmtInt(mine)}`);
@@ -1344,6 +1882,17 @@ function verdict(myTeam, oppTeam, selfName = SELF_DS_NAME) {
     .map((p) => stripClan(p.name));
   let text = parts.join("; ") + ".";
   if (weak.length) text += ` Weak teammate(s): ${weak.join(", ")}.`;
+  const leaveRisky = myTeam
+    .filter((p) => stripClan(p.name || "").toLowerCase() !==
+      selfName.toLowerCase() && leaveRisk(p))
+    .map((p) => stripClan(p.name || p.query || "?"));
+  if (leaveRisky.length) {
+    text += ` ⚠ Leave-risk teammate(s): ${leaveRisky.join(", ")}.`;
+  }
+  if (directKnown) {
+    const directText = directOpponentText(myTeam, oppTeam, selfName);
+    if (directText) text += ` ${directText}`;
+  }
   if (mine !== null && theirs !== null) {
     const diff = mine - theirs;
     if (diff <= -800) text += " Rough lobby — leaving is defensible.";
@@ -1355,10 +1904,12 @@ function verdict(myTeam, oppTeam, selfName = SELF_DS_NAME) {
   }
   return prefix + text + suffix;
 }
-function rosterVerdict(grouped, selfName = SELF_DS_NAME) {
+function rosterVerdict(grouped, selfName = SELF_DS_NAME,
+                       directKnown = false) {
   if (!grouped || !Object.keys(grouped).length) return "";
   if ("Your team" in grouped && "Opponents" in grouped) {
-    let text = verdict(grouped["Your team"], grouped["Opponents"], selfName);
+    let text = verdict(grouped["Your team"], grouped["Opponents"],
+                       selfName, directKnown);
     const unknown = grouped[TEAMS_UNKNOWN_LABEL] || [];
     if (unknown.length) {
       const names = unknown
@@ -1401,9 +1952,12 @@ function estimateStrength(p) {
   }
   return [null, false];
 }
-function laneMatchups(myTeam, oppTeam) {
+function laneMatchups(myTeam, oppTeam, selfName = SELF_DS_NAME) {
   // Direct-cross lanes: teammate i vs opponent i, by lobby order.
+  // Your lane is marked is_direct (its opponent is your direct
+  // opponent) and weighted heaviest in laneScore.
   if (!myTeam.length || myTeam.length !== oppTeam.length) return [];
+  const myIdx = selfIndex(myTeam, selfName);
   return myTeam.map((mine, i) => {
     const opp = oppTeam[i];
     const [myStr, myReal] = estimateStrength(mine);
@@ -1419,16 +1973,20 @@ function laneMatchups(myTeam, oppTeam) {
              mine: stripClan(mine.name || mine.query || "?"),
              opp: stripClan(opp.name || opp.query || "?"),
              diff, result, rough: !(myReal && oppReal),
+             is_direct: i === myIdx,
              opp_banned: Boolean(opp.banned) };
   });
 }
 function laneText(lane) {
+  const mark = lane.is_direct ? "🎯 " : "";
   if (lane.result === "banned") {
-    return `${lane.index}) ${lane.mine} ▸ ⛔ lose (banned)`;
+    return `${mark}${lane.index}) ${lane.mine} ▸ ⛔ lose (banned)`;
   }
-  if (lane.result === "unknown") return `${lane.index}) ${lane.mine} ▸ unknown`;
+  if (lane.result === "unknown") {
+    return `${mark}${lane.index}) ${lane.mine} ▸ unknown`;
+  }
   const rough = lane.rough ? "~" : "";
-  return `${lane.index}) ${lane.mine} ▸ ${lane.result} ` +
+  return `${mark}${lane.index}) ${lane.mine} ▸ ${lane.result} ` +
     `(${fmtSigned(lane.diff)}${rough})`;
 }
 function laneCounts(lanes) {
@@ -1440,9 +1998,13 @@ function laneCounts(lanes) {
 function laneScore(lanes) {
   let capped = 0.0;
   for (const lane of lanes) {
-    if (lane.result === "banned") capped -= LANE_DIFF_CAP;
+    // Your direct lane counts double: swap advice should prefer
+    // giving you the better direct matchup.
+    const weight = lane.is_direct ? DIRECT_OPP_WEIGHT : 1;
+    if (lane.result === "banned") capped -= weight * LANE_DIFF_CAP;
     else if (lane.diff !== null) {
-      capped += Math.max(-LANE_DIFF_CAP, Math.min(LANE_DIFF_CAP, lane.diff));
+      capped += weight *
+        Math.max(-LANE_DIFF_CAP, Math.min(LANE_DIFF_CAP, lane.diff));
     }
   }
   const [wins, , losses] = laneCounts(lanes);
@@ -1472,7 +2034,7 @@ function laneSwapAdvice(myTeam, oppTeam, selfName = SELF_DS_NAME) {
   const n = myTeam.length;
   if (n < 2 || n > 4 || oppTeam.length !== n) return null;
   if (myTeam.concat(oppTeam).some((p) => p.pending)) return null;
-  const currentLanes = laneMatchups(myTeam, oppTeam);
+  const currentLanes = laneMatchups(myTeam, oppTeam, selfName);
   const currentScore = laneScore(currentLanes);
   let selfIdx = myTeam.findIndex((p) =>
     stripClan(p.name || p.query || "").toLowerCase() ===
@@ -1481,7 +2043,7 @@ function laneSwapAdvice(myTeam, oppTeam, selfName = SELF_DS_NAME) {
   let best = null;
   for (const perm of permutations([...Array(n).keys()])) {
     if (perm.every((v, i) => v === i)) continue;
-    const lanes = laneMatchups(perm.map((i) => myTeam[i]), oppTeam);
+    const lanes = laneMatchups(perm.map((i) => myTeam[i]), oppTeam, selfName);
     const score = laneScore(lanes);
     const moved = perm.filter((v, slot) => v !== slot).length;
     const selfMoved = selfIdx !== null && perm.indexOf(selfIdx) !== selfIdx;
@@ -1531,15 +2093,35 @@ function teamStrength(players, excludeSelf = false, selfName = SELF_DS_NAME) {
   const avg = vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : null;
   return [avg, vals.length, real];
 }
+function weightedOppStrength(myTeam, oppTeam, selfName = SELF_DS_NAME) {
+  // Opponent strength average with your direct opponent weighted
+  // DIRECT_OPP_WEIGHT× (slot order known). Falls back to the plain
+  // average when you aren't in the roster. [avg, known, real]
+  const direct = directOpponent(myTeam, oppTeam, selfName);
+  if (!direct) return teamStrength(oppTeam);
+  let sum = 0, weightSum = 0, known = 0, real = 0;
+  oppTeam.forEach((p, i) => {
+    const [strength, isReal] = estimateStrength(p);
+    if (strength === null) return;
+    const weight = i === direct.index ? DIRECT_OPP_WEIGHT : 1;
+    sum += weight * strength;
+    weightSum += weight;
+    known++;
+    if (isReal) real++;
+  });
+  return [weightSum ? sum / weightSum : null, known, real];
+}
 function winProbability(myAvg, oppAvg) {
   return 1.0 / (1.0 + Math.exp(-(myAvg - oppAvg) / 400.0));
 }
 function lobbyMetrics(myTeam, oppTeam, useLanes = false,
                       selfName = SELF_DS_NAME) {
-  const lanes = useLanes ? laneMatchups(myTeam, oppTeam) : [];
+  const lanes = useLanes ? laneMatchups(myTeam, oppTeam, selfName) : [];
   const [mateAvg, mateKnown, mateReal] =
     teamStrength(myTeam, true, selfName);
-  const [oppAvg, oppKnown, oppReal] = teamStrength(oppTeam);
+  const [oppAvg, oppKnown, oppReal] = useLanes
+    ? weightedOppStrength(myTeam, oppTeam, selfName)
+    : teamStrength(oppTeam);
   const [myFullAvg, myFullKnown] = teamStrength(myTeam);
   // Winrate-implied estimates may refine a score, but with zero real
   // ratings among teammates/opponents there is nothing to judge:
@@ -1565,12 +2147,25 @@ function lobbyMetrics(myTeam, oppTeam, useLanes = false,
       stripClan(p.name || p.query || "").toLowerCase() !==
         selfName.toLowerCase() && playerColor(p) === "red");
     score -= 1.0 * redMates.length;
+    // Leave-risk teammates: early leaves showed up in 42% of
+    // Josh's losses vs 11% of wins (replay analysis, Dec 2026).
+    const leaveRisky = myTeam.filter((p) =>
+      stripClan(p.name || p.query || "").toLowerCase() !==
+        selfName.toLowerCase() && leaveRisk(p));
+    score -= 0.5 * leaveRisky.length;
     if (lanes.length) {
       const wins = lanes.filter((l) => l.result === "win").length;
       const losses = lanes.filter(
         (l) => l.result === "lose" || l.result === "banned").length;
       score += 0.5 * (wins - losses);
       if (losses >= 2 && wins === 0) score -= 1.0;
+      // Your direct lane counts extra, on top of the lane net.
+      const directLane = lanes.find((l) => l.is_direct);
+      if (directLane) {
+        if (directLane.result === "win") score += 0.5;
+        else if (directLane.result === "lose" ||
+                 directLane.result === "banned") score -= 0.5;
+      }
     }
     if (bannedMate) score = Math.min(score, -9.9);
     let label, color;
@@ -1882,19 +2477,54 @@ if (typeof document !== "undefined") {
   }
   async function enrich(result) {
     if (result.stage === "full" || !result.found) return result;
-    const fetchParse = async (url, parser) => {
-      try { return parser(await dsrGet(url)); } catch { return null; }
+    const fetchHtml = async (url) => {
+      try { return await dsrGet(url); } catch { return null; }
     };
-    const [profile, games] = await Promise.all([
-      fetchParse(`https://ds-rating.com/player/${result.id}`,
-                 parseProfileHtml),
-      fetchParse(`https://ds-rating.com/player/${result.id}/games`,
-                 parseGamesHtml),
+    const [profileHtml, gamesHtml] = await Promise.all([
+      fetchHtml(`https://ds-rating.com/player/${result.id}`),
+      fetchHtml(`https://ds-rating.com/player/${result.id}/games`),
     ]);
-    const merged = mergeEnrichment(result, profile, games);
+    const profile = profileHtml ? parseProfileHtml(profileHtml) : null;
+    const games = gamesHtml ? parseGamesHtml(gamesHtml) : null;
+    // Early double-gas: sample the player's most recent games'
+    // logs (background only; fast verdict already rendered).
+    // Failed/unidentified games never count, and an incomplete
+    // sample that doesn't already flag stays unknown and is NOT
+    // cached as a negative — next lobby retries.
+    let gasStats = null;
+    let gasComplete = false;
+    if (gamesHtml) {
+      const gameIds = parseGameIdsHtml(gamesHtml);
+      const counts = await Promise.all(gameIds.map(async (gid) => {
+        const html = await fetchHtml(`https://ds-rating.com/game/${gid}`);
+        if (!html) return { failed: true, count: null };
+        return { failed: false,
+                 count: parseGameLogEarlyGas(html, result.id,
+                                             result.name) };
+      }));
+      const stats = earlyDoubleGasStats(counts.map((c) => c.count));
+      const incomplete = counts.some(
+        (c) => c.failed || c.count === null);
+      gasComplete = !incomplete;
+      if (!incomplete ||
+          stats.early_double_gas_games >= EARLY_GAS_MIN_GAMES) {
+        gasStats = stats;
+      }
+    }
+    const merged = mergeEnrichment(result, profile, games, gasStats);
     merged._ts = Date.now() / 1000;
-    cache.players[stripClan(result.query || "").toLowerCase()] = merged;
-    saveCache();
+    // Cache only a complete enrichment. A failed profile/games
+    // fetch or an incomplete gas sample is unknown, not a
+    // negative fact — leaving it uncached lets the next lobby
+    // retry instead of sticking for 12h. (A confirmed early
+    // double-gas flag is factual even from a partial sample.)
+    if (profile && gamesHtml &&
+        (gasComplete ||
+         (gasStats &&
+          gasStats.early_double_gas_games >= EARLY_GAS_MIN_GAMES))) {
+      cache.players[stripClan(result.query || "").toLowerCase()] = merged;
+      saveCache();
+    }
     return merged;
   }
   function arcadeCached(handle) {
@@ -2137,6 +2767,9 @@ if (typeof document !== "undefined") {
     finderResults: $("finder-results"),
     tagHint: $("tag-hint"), tagHintFind: $("tag-hint-find"),
     autoOff: $("auto-off"),
+    ocrDebug: $("ocr-debug"), ocrDebugOut: $("ocr-debug-out"),
+    hopHistory: $("hop-history"),
+    hopHistoryList: $("hop-history-list"),
   };
   let scanningOn = config.scanning;
   let rosterSource = "none"; // lobby | manual | watch | none
@@ -2155,6 +2788,9 @@ if (typeof document !== "undefined") {
   const alertTracker = new AlertTracker(
     selfNameFromBattletag(config.battletag));
   const gameStartDetector = new GameStartDetector();
+  let hopHistory = [];        // capped/deduped, see recordHopHistory
+  let slotRaceByName = {};    // normalized name -> selected race
+  let ocrDebugOn = false;
 
   const setStatus = (text) => { els.status.textContent = text; };
   function setScreenScanStatus(text) {
@@ -2194,6 +2830,19 @@ if (typeof document !== "undefined") {
     const grouped = {};
     const rowHtml = [];
     rowPlayers = new Map();
+    // Direct opponent row: opponent in your slot, only when slot
+    // order is known (lobby feed / watch OCR, not manual names).
+    const slotOrderKnown = rosterSource === "lobby" ||
+      rosterSource === "watch";
+    const selfNameEarly = selfNameFromBattletag(els.tag.value);
+    let directKey = null;
+    if (slotOrderKnown) {
+      const mine = entries.filter((e) => e.label === "Your team");
+      const opps = entries.filter((e) => e.label === "Opponents");
+      const idx = mine.findIndex((e) =>
+        stripClan(e.raw).toLowerCase() === selfNameEarly.toLowerCase());
+      if (idx >= 0 && idx < opps.length) directKey = opps[idx].key;
+    }
     for (const [kind, e] of rosterDisplayRows(entries)) {
       if (kind === "section") {
         rowHtml.push(`<tr class="section"><td colspan="11">──── ` +
@@ -2203,6 +2852,7 @@ if (typeof document !== "undefined") {
       const p = { ...(e.data || { name: e.raw, query: e.raw,
                                   found: null, pending: true }) };
       p.banned = Boolean(e.banned);
+      p.slot_race = slotRaceByName[normalizeOcrName(e.raw)] || null;
       p.seen_flag = history.flagFor(e.raw, e.handle, currentSession);
       (grouped[e.label] = grouped[e.label] || []).push(p);
       rowPlayers.set(e.key, { raw: e.raw, p });
@@ -2213,8 +2863,12 @@ if (typeof document !== "undefined") {
       const recentW = p.recent_games
         ? `${p.recent_win_pct}% (${p.recent_wins}/${p.recent_games})` : "—";
       const arcade = p.arcade_ds_games;
+      const isDirect = e.key === directKey;
+      const isTeammate = e.label === "Your team" &&
+        stripClan(e.raw).toLowerCase() !== selfNameEarly.toLowerCase();
       const cells = [
-        (p.banned ? "⛔ " : "") + (p.name || p.query || "?"),
+        (isDirect ? "🎯 " : "") + (p.banned ? "⛔ " : "") +
+          (p.name || p.query || "?"),
         p.rating ?? "—",
         p.position || "—",
         p.winrate || "—",
@@ -2225,11 +2879,14 @@ if (typeof document !== "undefined") {
         p.main_commander || "—",
         form,
       ];
+      const flags = playerFlags(p, isTeammate);
+      if (isDirect) flags.unshift("🎯 direct opponent");
       rowHtml.push(
-        `<tr class="player ${tag}${e.key === selectedKey ? " selected" : ""}" ` +
+        `<tr class="player ${tag}${e.key === selectedKey ? " selected" : ""}` +
+        `${isDirect ? " direct-opp" : ""}" ` +
         `data-key="${escapeHtml(e.key)}">` +
         cells.map((c) => `<td>${escapeHtml(c)}</td>`).join("") +
-        `<td class="flags">${escapeHtml(playerFlags(p).join("; "))}</td>` +
+        `<td class="flags">${escapeHtml(flags.join("; "))}</td>` +
         `<td><button type="button" class="ban-btn" data-ban-key="` +
         `${escapeHtml(e.key)}" title="Mark/unmark as bad">⛔</button></td></tr>`);
     }
@@ -2239,7 +2896,7 @@ if (typeof document !== "undefined") {
 
     const selfName = selfNameFromBattletag(els.tag.value);
     alertTracker.selfName = selfName.toLowerCase();
-    let text = rosterVerdict(grouped, selfName);
+    let text = rosterVerdict(grouped, selfName, slotOrderKnown);
     const pending = entries.filter((e) => e.stage === "pending").length;
     const fast = entries.filter((e) => e.stage === "fast").length;
     if (pending) {
@@ -2257,6 +2914,17 @@ if (typeof document !== "undefined") {
       }
     }
     els.verdict.textContent = text;
+    if (grouped["Your team"] && grouped["Opponents"] &&
+        (rosterSource === "watch" || rosterSource === "lobby")) {
+      const teams = [grouped["Your team"], grouped["Opponents"]]
+        .map((team) => team.map((p) => p.name || p.query));
+      const full = teams.flat().length >= 6;
+      hopHistory = recordHopHistory(hopHistory, {
+        teams, verdict: text, live: true, full,
+        state: full ? "full — countdown/starting" : "forming",
+      });
+      renderHopHistory();
+    }
     const bannedAlert = ["Your team", TEAMS_UNKNOWN_LABEL].some((label) =>
       (grouped[label] || []).some((p) => p.banned &&
         stripClan(p.name || "").toLowerCase() !== selfName.toLowerCase()));
@@ -2346,6 +3014,22 @@ if (typeof document !== "undefined") {
         // Watch mode is showing an instant roster from the user's own
         // screen; the laggy feed must not overwrite it (or reset
         // alerts/history under it). Feed age/finder still update.
+        // But feed exact names can correct OCR spellings when the
+        // feed roster substantially matches the watch roster.
+        if (result.found && watchState.guard &&
+            watchState.guard.appliedTeams) {
+          const feedTeams = Object.values(result.named_teams || {});
+          const cc = crossCheckFeedNames(
+            watchState.guard.appliedTeams, feedTeams);
+          if (cc.corrections > 0) {
+            watchState.guard.appliedTeams = cc.teams;
+            watchState.appliedKey = cc.teams.map((block) =>
+              block.map((n) => stripClan(n).toLowerCase())
+                .join(",")).join("|");
+            roster.setRoster({ "Your team": cc.teams[0],
+                               "Opponents": cc.teams[1] });
+          }
+        }
         wasInLobby = true;
         return true;
       }
@@ -2494,6 +3178,32 @@ if (typeof document !== "undefined") {
       manualScan();
     }
   });
+  function renderHopHistory() {
+    if (!els.hopHistory || !els.hopHistoryList) return;
+    els.hopHistory.hidden = !hopHistory.length;
+    const now = Date.now();
+    els.hopHistoryList.innerHTML = hopHistory.map((h) => {
+      const ageS = Math.max(0,
+        Math.round((now - h.lastSeenAt) / 1000));
+      const names = h.teams.flat()
+        .map((n) => stripClan(n)).join(", ");
+      const verdict = (h.verdict || "").split(". ")[0];
+      return `<li><strong>${escapeHtml(h.state || "")}</strong> ` +
+        `${ageS}s ago · ${escapeHtml(names)}` +
+        (h.visits > 1 ? ` · ×${h.visits} visits` : "") +
+        `<br><span class="hop-verdict">${escapeHtml(verdict)}` +
+        `</span></li>`;
+    }).join("");
+  }
+  if (els.ocrDebug) {
+    els.ocrDebug.addEventListener("click", () => {
+      ocrDebugOn = !ocrDebugOn;
+      els.ocrDebug.classList.toggle("off", !ocrDebugOn);
+      els.ocrDebug.classList.toggle("on", ocrDebugOn);
+      els.ocrDebug.setAttribute("aria-pressed", String(ocrDebugOn));
+      if (els.ocrDebugOut) els.ocrDebugOut.hidden = !ocrDebugOn;
+    });
+  }
   els.clear.addEventListener("click", () => {
     roster.clear();
     els.manual.value = "";
@@ -3158,8 +3868,21 @@ if (typeof document !== "undefined") {
     const groups = boxTeams ? teamsFromBoxTexts(texts)
                             : extractOcrGroups(texts[0]);
     const selfName = stripClan(els.tag.value).toLowerCase();
-    const decision = watchRosterDecision(
-      w.appliedKey, groups, selfName, boxTeams);
+    if (!w.guard) w.guard = createWatchGuard();
+    const slotTeams = boxTeams ? slotsFromBoxTexts(texts) : null;
+    const decision = guardWatchDecision(w.guard, watchRosterDecision(
+      w.appliedKey, groups, selfName, boxTeams,
+      boxTeams ? boxOccupancyFromTexts(texts) : null, slotTeams));
+    if (ocrDebugOn && els.ocrDebugOut) {
+      const regions = normalizeOcrRegions(config.ocr_regions);
+      els.ocrDebugOut.textContent =
+        `boxes: ${JSON.stringify(regions)}\n` +
+        `decision: ${decision.action}` +
+        `${decision.reason ? " (" + decision.reason + ")" : ""}\n` +
+        (slotTeams ? `slots: ${JSON.stringify(slotTeams)}\n` : "") +
+        texts.map((t, i) =>
+          `--- box ${i + 1} raw ---\n${t || "(empty)"}`).join("\n");
+    }
     const when = new Date().toLocaleTimeString("en-GB");
     if (decision.action === "apply") {
       if (!w.hasRoster) {
@@ -3170,6 +3893,14 @@ if (typeof document !== "undefined") {
       }
       w.hasRoster = true;
       w.appliedKey = decision.key;
+      slotRaceByName = {};
+      for (const slots of decision.slots || []) {
+        for (const slot of slots) {
+          if (slot.state === "player" && slot.race) {
+            slotRaceByName[normalizeOcrName(slot.name)] = slot.race;
+          }
+        }
+      }
       const named = { "Your team": decision.teams[0],
                       "Opponents": decision.teams[1] };
       currentSession = w.sessionId;
@@ -3187,6 +3918,40 @@ if (typeof document !== "undefined") {
         `👁 Watching — roster updated ${when} ` +
         `(${decision.names.length} players). Fix any OCR misreads ` +
         "in the manual box; watch keeps updating as the lobby changes.");
+    } else if (decision.action === "stale") {
+      // Lobby gone: keep roster for the clear lag, marked stale
+      // with countdown (lobby-hop review). Timer clears it if no
+      // lobby reappears; game-start auto-off overrides the lag.
+      const remainS = Math.max(0,
+        Math.ceil((decision.clearAt - Date.now()) / 1000));
+      setScreenScanStatus(
+        `👁 Watching — lobby gone, keeping last roster ` +
+        `(${decision.names.length} players) for review; ` +
+        `clears in ~${remainS}s unless you enter a lobby.`);
+      if (w.staleTimer) clearTimeout(w.staleTimer);
+      const staleSince = decision.staleSince;
+      w.staleTimer = setTimeout(() => {
+        if (watchState !== w || !w.guard ||
+            w.guard.staleSince !== staleSince) return;
+        w.guard = createWatchGuard();
+        w.hasRoster = false;
+        w.appliedKey = null;
+        w.sessionId = null;
+        roster.clear();
+        rosterSource = "none";
+        setScreenScanStatus(
+          "👁 Watching — stale roster cleared. Join or host a " +
+          "Direct Strike lobby and it will appear here.");
+      }, Math.max(0, decision.clearAt - Date.now()));
+    } else if (decision.action === "clear") {
+      w.hasRoster = false;
+      w.appliedKey = null;
+      w.sessionId = null;
+      roster.clear();
+      rosterSource = "none";
+      setScreenScanStatus(
+        "👁 Watching — stale roster cleared. Join or host a " +
+        "Direct Strike lobby and it will appear here.");
     } else if (decision.action === "no-lobby") {
       const selfAbsent = decision.reason === "self-absent";
       if (w.hasRoster) {
@@ -3211,6 +3976,31 @@ if (typeof document !== "undefined") {
           : "👁 Watching — no lobby roster seen yet. Join or host " +
             "a Direct Strike lobby and it will appear here.");
       }
+    } else if (decision.action === "partial") {
+      if (w.lastAction !== "partial:" + decision.key) {
+        setScreenScanStatus(
+          `👁 Watching — read ${decision.names.length} names at ` +
+          `${when}, but a team box has no EMPTY slot for the ` +
+          "missing player, so the read looks incomplete. " +
+          "Re-checking before applying a partial roster.");
+      }
+      w.lastAction = "partial:" + decision.key;
+      if (config.auto_off_on_game_start) {
+        gameStartDetector.noteWatch({
+          action: "partial", namesCount: decision.names.length });
+      }
+      return;
+    } else if (decision.action === "hold") {
+      // Weaker read than the established roster: keep the roster,
+      // re-OCR soon to confirm or refute (see guardWatchDecision).
+      if (w.lastAction !== "hold:" + decision.pendingKey) {
+        setScreenScanStatus(
+          `👁 Watching — read ${decision.readNames.length} names at ` +
+          `${when}, fewer/different than the established ` +
+          `${decision.names.length}-player roster, so nothing was ` +
+          "applied yet. Re-checking to confirm before shrinking " +
+          "the roster (OCR reads vary on a static lobby).");
+      }
     } else if (decision.action === "unusable" &&
                w.lastAction !== decision.action + ":" + decision.reason) {
       setScreenScanStatus(
@@ -3223,7 +4013,9 @@ if (typeof document !== "undefined") {
             "applied. ") +
         "Make sure the whole lobby roster is visible.");
     }
-    w.lastAction = decision.action + ":" + decision.reason;
+    w.lastAction = decision.action === "hold"
+      ? "hold:" + decision.pendingKey
+      : decision.action + ":" + decision.reason;
     if (config.auto_off_on_game_start &&
         gameStartDetector.noteWatch({
           action: decision.action,
@@ -3247,8 +4039,9 @@ if (typeof document !== "undefined") {
       console.warn("[screen-watch] signature failed", e);
       return;
     }
-    const forceMs = gameStartDetector.pending
-      ? 10000 : WATCH_FORCE_OCR_MS;
+    const guardPending = w.guard && w.guard.pendingCount > 0;
+    const forceMs = guardPending ? WATCH_PENDING_FORCE_OCR_MS
+      : gameStartDetector.pending ? 10000 : WATCH_FORCE_OCR_MS;
     const forced = now - w.lastOcrAt >= forceMs;
     // Per-box signatures: OCR only the box(es) whose pixels changed
     // (a team switch changes both). Cached text for an unchanged
@@ -3429,6 +4222,7 @@ if (typeof document !== "undefined") {
       lastCheckAt: 0,
       lastOcrAt: 0, ocrBusy: false, ocrErrors: 0, appliedKey: null,
       hasRoster: false, sessionId: null, lastAction: null,
+      guard: createWatchGuard(),
       rvfcId: null, timerId: null,
     };
     watchState = w;
@@ -3867,6 +4661,9 @@ if (typeof module !== "undefined" && module.exports) {
     configBool, BanList, PlayerHistory, parseHandle, arcadeProfileUrl,
     parseMostPlayedHtml, normalizeSearchResults, rankCandidates,
     recentWinStats, parseGamesHtml, parseProfileHtml, mergeEnrichment,
+    parseGameIdsHtml, parseGameLogEarlyGas, earlyDoubleGasStats,
+    leaveRisk, directOpponent, directOpponentText, selfIndex,
+    DIRECT_MATCHUP_BASELINES, EARLY_GAS_SAMPLE,
     findMyLobby, lobbyRoster, namedLobbyTeams, scanLobbyResult,
     scanStatusText, scanStatusLine, clearStatusText,
     parseFeedTimestamp, feedObservedAt, formatFeedAge, FeedPollScheduler,
@@ -3875,10 +4672,17 @@ if (typeof module !== "undefined" && module.exports) {
     screenCaptureErrorText, SCREEN_PICKER_TIMEOUT_MS,
     displayMediaConstraints, frameSignature, frameChangeRatio,
     frameChanged, orientOcrTeams, watchRosterDecision,
+    createWatchGuard, guardWatchDecision, WATCH_SHRINK_CONFIRM_READS,
+    WATCH_GUARD_STALE_MS, WATCH_CLEAR_LAG_MS,
+    ocrNameMatches, slotsFromBoxText, slotsFromBoxTexts,
+    teamsFromSlots, slotTransition, lobbyFingerprint,
+    recordHopHistory, HOP_HISTORY_CAP, HOP_HISTORY_EXPIRE_MS,
+    crossCheckFeedNames,
     DEFAULT_OCR_REGIONS, normalizeOcrRegion, ocrRegionPixels,
     ocrRegionFromDrag, ocrRegionEquals, ocrRegionLabel,
     normalizeOcrRegions, ocrRegionsEqual, ocrRegionsLabel,
     signaturesChanged, namesFromBoxText, teamsFromBoxTexts,
+    boxOccupancyFromTexts,
     feedShouldYieldToWatch, GameStartDetector,
     GAME_START_FEED_GONE_MS, GAME_START_WATCH_GONE_MS,
     WATCH_FRAME_INTERVAL_MS, WATCH_FORCE_OCR_MS, WATCH_CHANGE_RATIO,

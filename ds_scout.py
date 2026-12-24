@@ -45,6 +45,22 @@ NEW_DS_GAMES_MAX = 50          # under this many DS games = "new" flag
 LOBBY_POLL_SECONDS = 2         # sc2arcade open-lobbies poll interval
 LOBBY_POLL_MAX_SECONDS = 10    # backoff cap when the feed errors
 LOOKUP_WORKERS = 4             # parallel player lookups
+EARLY_GAS_SAMPLE = 15          # recent games sampled for gas timing
+EARLY_GAS_WINDOW_SECONDS = 60
+EARLY_GAS_MIN_GAMES = 2        # flag only if >1 sampled game
+LEAVE_RISK_MIN_RATE = 10       # % of games left (ds-rating profile)
+AFK_RISK_MIN_RATE = 3          # % of games AFK (ds-rating profile)
+LEAVE_RISK_MIN_GAMES = 50      # don't flag tiny samples
+ENRICHMENT_VERSION = 2         # bump: old cache lacks gas/leave data
+# Josh's replay-derived direct-matchup baselines (Protoss, Dec 2026):
+# historical record vs the race directly across from him, shown as a
+# baseline only — not a prediction for any single lobby.
+DIRECT_MATCHUP_BASELINES = {
+    "terran": {"wins": 51, "losses": 7},
+    "protoss": {"wins": 36, "losses": 8},
+    "zerg": {"wins": 35, "losses": 11},
+}
+DIRECT_OPP_WEIGHT = 2          # direct opponent counts double
 # Placeholder only: set your own BattleTag in the window on first run
 # (saved to config.json). Note the number sc2arcade lists for you can
 # differ from your Battle.net number; matching falls back to the name
@@ -131,6 +147,11 @@ def cache_entry_fresh(entry, now=None):
     a network/proxy failure is not evidence a player is unrated.
     """
     if not isinstance(entry, dict) or not entry or entry.get("error"):
+        return False
+    # Positive entries from before the gas/leave enrichment existed
+    # lack those fields; treat as stale so they re-enrich once.
+    if entry.get("found") and \
+            (entry.get("_enrich_v") or 0) < ENRICHMENT_VERSION:
         return False
     if now is None:
         now = time.time()
@@ -523,6 +544,67 @@ def parse_games_html(page_html):
     return recent_win_stats(changes) or {}
 
 
+def parse_game_ids_html(page_html, limit=EARLY_GAS_SAMPLE):
+    """Recent game ids from a /player/{id}/games page, newest
+    first, deduped. Only /game/{id} links count."""
+    ids, seen = [], set()
+    for gid in re.findall(r'href="/game/(\d+)"', page_html or ""):
+        if gid not in seen:
+            seen.add(gid)
+            ids.append(gid)
+        if len(ids) >= limit:
+            break
+    return ids
+
+
+def _html_to_text(page_html):
+    text = re.sub(r"<script.*?</script>", " ", page_html or "",
+                  flags=re.S | re.I)
+    text = re.sub(r"<style.*?</style>", " ", text, flags=re.S | re.I)
+    text = html_mod.unescape(re.sub(r"<[^>]+>", " ", text))
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def parse_game_log_early_gas(page_html, player_id, player_name):
+    """Count this player's gas events at <=60s in one ds-rating
+    game page. Returns the count, or None when the player can't
+    be identified on the page (that game counts for nothing —
+    never guessed). Identification is by ds-rating player id link
+    (exact), falling back to clan-stripped actor name in the log."""
+    page_html = page_html or ""
+    wanted_id = None if player_id is None else str(player_id)
+    wanted_name = strip_clan(player_name or "").lower()
+    identified = wanted_id is not None and \
+        f'href="/player/{wanted_id}"' in page_html
+    early_gas = 0
+    for row in re.split(r"<tr[\s>]", page_html, flags=re.I)[1:]:
+        row = re.split(r"</tr>", row, flags=re.I)[0]
+        text = _html_to_text(row)
+        m = re.match(r"(\d+):(\d{2}) gas \d+ [+-]?\d+ (.+)$", text)
+        if not m:
+            continue
+        seconds = int(m.group(1)) * 60 + int(m.group(2))
+        actor = m.group(3).strip()
+        id_match = re.search(r'href="/player/(\d+)"', row)
+        actor_id = id_match.group(1) if id_match else None
+        is_player = (wanted_id is not None and actor_id == wanted_id) \
+            or (actor_id is None and wanted_name
+                and strip_clan(actor).lower() == wanted_name)
+        if is_player:
+            identified = True
+            if seconds <= EARLY_GAS_WINDOW_SECONDS:
+                early_gas += 1
+    return early_gas if identified else None
+
+
+def early_double_gas_stats(per_game_counts):
+    """Aggregate per-game early-gas counts (None = not counted).
+    Flag threshold applied by player_flags: >1 double-gas game."""
+    sampled = [c for c in per_game_counts if c is not None]
+    return {"early_double_gas_games": sum(1 for c in sampled if c >= 2),
+            "early_gas_sampled_games": len(sampled)}
+
+
 def parse_profile_html(page_html):
     """Extract main commander + recent form from a ds-rating profile page."""
     text = re.sub(r"<script.*?</script>", " ", page_html, flags=re.S | re.I)
@@ -546,18 +628,30 @@ def parse_profile_html(page_html):
     changes = re.findall(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} ([+-]\d+)", text)
     if changes:
         info["recent_changes"] = [int(c) for c in changes[:5]]
+    # "other leaves 50 (2.5%) afk 0" / "afk 7 (4.7%)" — leave/AFK
+    # history for the teammate leave-risk flag. Absent = unknown.
+    m = re.search(
+        r"other leaves (\d+) \(([\d.]+)%\) afk (\d+)(?: \(([\d.]+)%\))?",
+        text)
+    if m:
+        info["leaves"] = int(m.group(1))
+        info["leave_rate"] = float(m.group(2))
+        info["afk"] = int(m.group(3))
+        info["afk_rate"] = float(m.group(4)) if m.group(4) else 0.0
     m = re.search(r"region (\w+)", text)
     if m:
         info["region"] = m.group(1)
     return info
 
 
-def merge_enrichment(result, profile, games):
+def merge_enrichment(result, profile, games, gas_stats=None):
     """Merge profile/games-page data into a fast (search-only) result.
 
     Search data wins where present (rating/winrate/games are already
-    there); profile fills gaps and adds main commander + form; games
-    page adds Recent W%. Returns a new dict, stage='full'.
+    there); profile fills gaps and adds main commander + form +
+    leave/AFK; games page adds Recent W%; gas_stats adds early
+    double-gas counts (None = unknown, fields stay absent so no
+    flag is shown). Returns a new dict, stage='full'.
     """
     merged = dict(result)
     for k, v in (profile or {}).items():
@@ -566,7 +660,14 @@ def merge_enrichment(result, profile, games):
     if profile is not None:
         merged["main_commander"] = profile.get("main_commander")
         merged["recent_changes"] = profile.get("recent_changes")
+        merged["leaves"] = profile.get("leaves")
+        merged["leave_rate"] = profile.get("leave_rate")
+        merged["afk"] = profile.get("afk")
+        merged["afk_rate"] = profile.get("afk_rate")
     merged.update(games or {})
+    if gas_stats:
+        merged.update(gas_stats)
+    merged["_enrich_v"] = ENRICHMENT_VERSION
     merged["stage"] = "full"
     return merged
 
@@ -694,27 +795,59 @@ class Scout:
         return result
 
     def enrich(self, result):
-        """Second pass: profile + games page, merge, cache 12h."""
+        """Second pass: profile + games page + early-gas sample,
+        merge, cache 12h (complete enrichments only)."""
         if result.get("stage") == "full" or not result.get("found"):
             return result
         # Profile and games page are independent - fetch concurrently
         # (global request spacing still applies via dsr_get).
-        def fetch(url, parser):
+        def fetch_html(url):
             try:
-                return parser(dsr_get(url))
+                return dsr_get(url)
             except Exception:
                 return None
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             f_profile = pool.submit(
-                fetch, f"https://ds-rating.com/player/{result['id']}",
-                parse_profile_html)
+                fetch_html, f"https://ds-rating.com/player/{result['id']}")
             f_games = pool.submit(
-                fetch, f"https://ds-rating.com/player/{result['id']}/games",
-                parse_games_html)
-            profile, games = f_profile.result(), f_games.result()
-        merged = merge_enrichment(result, profile, games)
+                fetch_html,
+                f"https://ds-rating.com/player/{result['id']}/games")
+            profile_html, games_html = f_profile.result(), f_games.result()
+        profile = parse_profile_html(profile_html) if profile_html else None
+        games = parse_games_html(games_html) if games_html else None
+        # Early double-gas: sample the player's most recent games'
+        # logs (background only; fast verdict already rendered).
+        # Failed/unidentified games never count, and an incomplete
+        # sample that doesn't already flag stays unknown and is NOT
+        # cached as a negative — next lobby retries.
+        gas_stats, gas_complete = None, False
+        if games_html:
+            game_ids = parse_game_ids_html(games_html)
+
+            def fetch_game(gid):
+                html = fetch_html(f"https://ds-rating.com/game/{gid}")
+                if not html:
+                    return (True, None)
+                return (False, parse_game_log_early_gas(
+                    html, result.get("id"), result.get("name")))
+
+            with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=4) as pool:
+                counts = list(pool.map(fetch_game, game_ids))
+            stats = early_double_gas_stats([c for _f, c in counts])
+            incomplete = any(failed or c is None for failed, c in counts)
+            gas_complete = not incomplete
+            if not incomplete or \
+                    stats["early_double_gas_games"] >= EARLY_GAS_MIN_GAMES:
+                gas_stats = stats
+        merged = merge_enrichment(result, profile, games, gas_stats)
         merged["_ts"] = time.time()
-        self._store(strip_clan(result.get("query", "")).lower(), merged)
+        # Cache only a complete enrichment (see web enrich()).
+        if profile and games_html and (gas_complete or (
+                gas_stats and gas_stats["early_double_gas_games"]
+                >= EARLY_GAS_MIN_GAMES)):
+            self._store(strip_clan(result.get("query", "")).lower(),
+                        merged)
         return merged
 
     def lookup(self, raw_name, enrich=True):
@@ -1396,7 +1529,22 @@ class AlertTracker:
         return triggers if enabled else []
 
 
-def player_flags(p):
+def leave_risk(p):
+    """High leave/AFK history from the ds-rating profile, or None
+    when unknown / below threshold / too few games. Thresholds:
+    leaves >=10% of games or AFK >=3% (Jonas himself: 2.5% / 0%)."""
+    if (p.get("games") or 0) < LEAVE_RISK_MIN_GAMES:
+        return None
+    leave_rate, afk_rate = p.get("leave_rate"), p.get("afk_rate")
+    if leave_rate is None and afk_rate is None:
+        return None
+    if (leave_rate or 0) < LEAVE_RISK_MIN_RATE and \
+            (afk_rate or 0) < AFK_RISK_MIN_RATE:
+        return None
+    return {"leave_rate": leave_rate, "afk_rate": afk_rate}
+
+
+def player_flags(p, is_teammate=False):
     flags = []
     if p.get("banned"):
         flags.append("⛔ BANNED")
@@ -1429,12 +1577,86 @@ def player_flags(p):
     if (p.get("recent_games") or 0) >= 10 and \
             (p.get("recent_win_pct") is not None and p["recent_win_pct"] <= 30):
         flags.append("⚠ cold streak")
+    # Early double-gas: built gas twice inside 60s in >1 sampled
+    # recent game. Standard play is first gas when the enemy
+    # defense building falls; double-gassing at the start is
+    # greedy and punishable. Unknown (fields absent) shows nothing.
+    if (p.get("early_double_gas_games") or 0) >= EARLY_GAS_MIN_GAMES:
+        flags.append(
+            f"⛽ early double-gas ×{p['early_double_gas_games']}/"
+            f"{p.get('early_gas_sampled_games')}")
+    if is_teammate:
+        risk = leave_risk(p)
+        if risk:
+            bits = []
+            if risk["leave_rate"] is not None:
+                bits.append(f"leaves {risk['leave_rate']:g}%")
+            if risk["afk_rate"]:
+                bits.append(f"afk {risk['afk_rate']:g}%")
+            flags.append(f"⚠ leave risk ({', '.join(bits)})")
     if p.get("ambiguous"):
         flags.append("⚠ ambiguous match — double-click to pick")
     return flags
 
 
-def verdict(my_team, opp_team, self_name=SELF_DS_NAME):
+def self_index(my_team, self_name=SELF_DS_NAME):
+    for i, p in enumerate(my_team):
+        if strip_clan(p.get("name") or p.get("query", "")).lower() \
+                == self_name.lower():
+            return i
+    return None
+
+
+def direct_opponent(my_team, opp_team, self_name=SELF_DS_NAME):
+    """The opponent in your slot (slot order = lane order), or
+    None. Race is the ds-rating main race/commander — the lobby's
+    selected race isn't in the feed, so labeled as their main."""
+    i = self_index(my_team, self_name)
+    if i is None or i >= len(opp_team):
+        return None
+    opp = opp_team[i]
+    main = (opp.get("main_commander") or "").lower()
+    selected = (opp.get("slot_race") or "").lower()
+    race = (selected if selected in ("terran", "zerg", "protoss")
+            else main if main in ("terran", "zerg", "protoss")
+            else None)
+    return {"index": i, "player": opp,
+            "name": strip_clan(opp.get("name") or opp.get("query", "?")),
+            "race": race, "selected_race": selected or None,
+            "race_is_selected": selected in
+            ("terran", "zerg", "protoss"),
+            "main": opp.get("main_commander"),
+            "rating": opp.get("rating"),
+            "baseline": DIRECT_MATCHUP_BASELINES.get(race) if race else None}
+
+
+def direct_opponent_text(my_team, opp_team, self_name=SELF_DS_NAME):
+    d = direct_opponent(my_team, opp_team, self_name)
+    if not d:
+        return ""
+    if d.get("selected_race") == "random":
+        race_part = "random (selected in lobby)"
+    elif d["race"]:
+        race_part = (f"{d['race']} (selected in lobby)"
+                     if d.get("race_is_selected")
+                     else f"{d['race']} main")
+    elif d["main"]:
+        race_part = f"main {d['main']}"
+    else:
+        race_part = "race unknown yet"
+    rating_part = f", {d['rating']:,}" if d["rating"] is not None else ""
+    text = f"🎯 Direct opponent: {d['name']} ({race_part}{rating_part})."
+    if d["baseline"]:
+        wins, losses = d["baseline"]["wins"], d["baseline"]["losses"]
+        pct_base = round(100 * wins / (wins + losses))
+        text += (f" Your historical direct-{d['race']} baseline "
+                 f"~{pct_base}% ({wins}-{losses}) — baseline, "
+                 "not a guarantee.")
+    return text
+
+
+def verdict(my_team, opp_team, self_name=SELF_DS_NAME,
+            direct_known=False):
     """Plain-English stay/leave read. Teams are lists of lookup dicts."""
     def avg(players, exclude_self=False):
         vals = [p["rating"] for p in players
@@ -1443,7 +1665,17 @@ def verdict(my_team, opp_team, self_name=SELF_DS_NAME):
                          == self_name.lower())]
         return (sum(vals) / len(vals)) if vals else None
     mine = avg(my_team, exclude_self=True)
+    # Direct opponent counts double in the opponent average when
+    # slot order is known: your build/matchup is decided across
+    # from you, so that rating matters most.
+    direct = direct_opponent(my_team, opp_team, self_name) \
+        if direct_known else None
     theirs = avg(opp_team)
+    if direct and direct["rating"] is not None:
+        rated = [p for p in opp_team if p.get("rating") is not None]
+        weight_sum = len(rated) - 1 + DIRECT_OPP_WEIGHT
+        theirs = (sum(p["rating"] for p in rated)
+                  + (DIRECT_OPP_WEIGHT - 1) * direct["rating"]) / weight_sum
     # A banned teammate dominates the verdict, ratings or not.
     def banned_names(players, exclude_self=False):
         return [strip_clan(p.get("name") or p.get("query", "?"))
@@ -1470,10 +1702,13 @@ def verdict(my_team, opp_team, self_name=SELF_DS_NAME):
         no_ratings = ("Only your rating found so far — can't judge "
                       "this lobby yet." if self_rated else
                       "No ratings found yet — can't judge this lobby.")
+        direct_text = direct_opponent_text(my_team, opp_team, self_name) \
+            if direct_known else ""
         if prefix or suffix:
             short = re.sub(r" — can't judge.*$", ".", no_ratings)
-            return (prefix + short).strip() + suffix
-        return no_ratings
+            return (prefix + short).strip() + \
+                (f" {direct_text}" if direct_text else "") + suffix
+        return no_ratings + (f" {direct_text}" if direct_text else "")
     parts = []
     if mine is not None:
         parts.append(f"your teammates avg {mine:,.0f}")
@@ -1485,6 +1720,16 @@ def verdict(my_team, opp_team, self_name=SELF_DS_NAME):
     text = "; ".join(parts) + "."
     if weak:
         text += f" Weak teammate(s): {', '.join(weak)}."
+    leave_risky = [strip_clan(p.get("name") or p.get("query", "?"))
+                   for p in my_team
+                   if strip_clan(p.get("name", "")).lower()
+                   != self_name.lower() and leave_risk(p)]
+    if leave_risky:
+        text += f" ⚠ Leave-risk teammate(s): {', '.join(leave_risky)}."
+    if direct_known:
+        direct_text = direct_opponent_text(my_team, opp_team, self_name)
+        if direct_text:
+            text += f" {direct_text}"
     if mine is not None and theirs is not None:
         diff = mine - theirs
         if diff <= -800:
@@ -1500,7 +1745,8 @@ def verdict(my_team, opp_team, self_name=SELF_DS_NAME):
     return prefix + text + suffix
 
 
-def roster_verdict(grouped, self_name=SELF_DS_NAME):
+def roster_verdict(grouped, self_name=SELF_DS_NAME,
+                   direct_known=False):
     """Verdict for a {label: [player dicts]} roster, label-aware.
 
     A team-average verdict is only computed when both sides are known
@@ -1513,7 +1759,7 @@ def roster_verdict(grouped, self_name=SELF_DS_NAME):
         return ""
     if "Your team" in grouped and "Opponents" in grouped:
         text = verdict(grouped["Your team"], grouped["Opponents"],
-                       self_name)
+                       self_name, direct_known)
         unknown = grouped.get(TEAMS_UNKNOWN_LABEL) or []
         if unknown:
             names = ", ".join(
@@ -1560,7 +1806,7 @@ def estimate_strength(p):
     return (None, False)
 
 
-def lane_matchups(my_team, opp_team):
+def lane_matchups(my_team, opp_team, self_name=SELF_DS_NAME):
     """Direct-cross lanes: teammate i vs opponent i, by lobby order.
 
     The sc2arcade feed gives each slot a slot number + team; teams are
@@ -1572,6 +1818,7 @@ def lane_matchups(my_team, opp_team):
     """
     if not my_team or len(my_team) != len(opp_team):
         return []
+    my_idx = self_index(my_team, self_name)
     lanes = []
     for i, (mine, opp) in enumerate(zip(my_team, opp_team), start=1):
         my_name = strip_clan(mine.get("name") or mine.get("query", "?"))
@@ -1593,18 +1840,20 @@ def lane_matchups(my_team, opp_team):
         lanes.append({"index": i, "mine": my_name, "opp": opp_name,
                       "diff": diff, "result": result,
                       "rough": not (my_real and opp_real),
+                      "is_direct": (i - 1) == my_idx,
                       "opp_banned": bool(opp.get("banned"))})
     return lanes
 
 
 def lane_text(lane):
     """Compact lane segment, e.g. '1) You ▸ win (+2,909)'."""
+    mark = "🎯 " if lane.get("is_direct") else ""
     if lane["result"] == "banned":
-        return f"{lane['index']}) {lane['mine']} ▸ ⛔ lose (banned)"
+        return f"{mark}{lane['index']}) {lane['mine']} ▸ ⛔ lose (banned)"
     if lane["result"] == "unknown":
-        return f"{lane['index']}) {lane['mine']} ▸ unknown"
+        return f"{mark}{lane['index']}) {lane['mine']} ▸ unknown"
     rough = "~" if lane["rough"] else ""
-    return (f"{lane['index']}) {lane['mine']} ▸ {lane['result']} "
+    return (f"{mark}{lane['index']}) {lane['mine']} ▸ {lane['result']} "
             f"({lane['diff']:+,.0f}{rough})")
 
 
@@ -1635,11 +1884,14 @@ def _lane_counts(lanes):
 def _lane_score(lanes):
     capped = 0.0
     for lane in lanes:
+        # Your direct lane counts double: swap advice should
+        # prefer giving you the better direct matchup.
+        weight = DIRECT_OPP_WEIGHT if lane.get("is_direct") else 1
         if lane["result"] == "banned":
-            capped -= LANE_DIFF_CAP
+            capped -= weight * LANE_DIFF_CAP
         elif lane["diff"] is not None:
-            capped += max(-LANE_DIFF_CAP,
-                          min(LANE_DIFF_CAP, lane["diff"]))
+            capped += weight * max(-LANE_DIFF_CAP,
+                                   min(LANE_DIFF_CAP, lane["diff"]))
     wins, _toss, losses = _lane_counts(lanes)
     return (wins, -losses, capped)
 
@@ -1665,7 +1917,7 @@ def lane_swap_advice(my_team, opp_team, self_name=SELF_DS_NAME):
         return None
     if any(p.get("pending") for p in list(my_team) + list(opp_team)):
         return None
-    current_lanes = lane_matchups(my_team, opp_team)
+    current_lanes = lane_matchups(my_team, opp_team, self_name)
     current_score = _lane_score(current_lanes)
     self_idx = next(
         (i for i, p in enumerate(my_team)
@@ -1675,7 +1927,8 @@ def lane_swap_advice(my_team, opp_team, self_name=SELF_DS_NAME):
     for perm in itertools.permutations(range(n)):
         if perm == tuple(range(n)):
             continue
-        lanes = lane_matchups([my_team[i] for i in perm], opp_team)
+        lanes = lane_matchups([my_team[i] for i in perm], opp_team,
+                              self_name)
         score = _lane_score(lanes)
         moved = sum(1 for slot in range(n) if perm[slot] != slot)
         self_moved = (self_idx is not None
@@ -1731,6 +1984,25 @@ def _team_strength(players, exclude_self=False, self_name=SELF_DS_NAME):
     return avg, len(vals), real
 
 
+def _weighted_opp_strength(my_team, opp_team, self_name=SELF_DS_NAME):
+    """Opponent strength average with your direct opponent weighted
+    DIRECT_OPP_WEIGHTx (slot order known). Plain average fallback."""
+    direct = direct_opponent(my_team, opp_team, self_name)
+    if not direct:
+        return _team_strength(opp_team)
+    total, weight_sum, known, real = 0.0, 0, 0, 0
+    for i, p in enumerate(opp_team):
+        strength, is_real = estimate_strength(p)
+        if strength is None:
+            continue
+        weight = DIRECT_OPP_WEIGHT if i == direct["index"] else 1
+        total += weight * strength
+        weight_sum += weight
+        known += 1
+        real += 1 if is_real else 0
+    return (total / weight_sum if weight_sum else None), known, real
+
+
 def win_probability(my_avg, opp_avg):
     """Logistic on team-average diff (scale 400): equal = 50%,
     +500 avg diff ≈ 78%, monotonic in diff."""
@@ -1756,10 +2028,13 @@ def lobby_metrics(my_team, opp_team, use_lanes=False,
     verdict says "can't judge", so no stay/leave score and no win %
     either (a banned teammate still caps to leave).
     """
-    lanes = lane_matchups(my_team, opp_team) if use_lanes else []
+    lanes = lane_matchups(my_team, opp_team, self_name) \
+        if use_lanes else []
     mate_avg, mate_known, mate_real = _team_strength(
         my_team, exclude_self=True, self_name=self_name)
-    opp_avg, opp_known, opp_real = _team_strength(opp_team)
+    opp_avg, opp_known, opp_real = (
+        _weighted_opp_strength(my_team, opp_team, self_name)
+        if use_lanes else _team_strength(opp_team))
     my_full_avg, my_full_known, _ = _team_strength(my_team)
     has_real_rating = mate_real + opp_real > 0
     banned_mate = any(
@@ -1785,6 +2060,12 @@ def lobby_metrics(my_team, opp_team, use_lanes=False,
                      .lower() != self_name.lower()
                      and player_color(p) == "red"]
         score -= 1.0 * len(red_mates)
+        # Leave-risk teammates: early leaves in 42% of Josh's
+        # losses vs 11% of wins (replay analysis, Dec 2026).
+        leave_risky = [p for p in my_team
+                       if strip_clan(p.get("name") or p.get("query", ""))
+                       .lower() != self_name.lower() and leave_risk(p)]
+        score -= 0.5 * len(leave_risky)
         if lanes:
             wins = sum(1 for l in lanes if l["result"] == "win")
             losses = sum(1 for l in lanes
@@ -1792,6 +2073,14 @@ def lobby_metrics(my_team, opp_team, use_lanes=False,
             score += 0.5 * (wins - losses)
             if losses >= 2 and wins == 0:
                 score -= 1.0
+            # Your direct lane counts extra, on top of lane net.
+            direct_lane = next((l for l in lanes if l.get("is_direct")),
+                               None)
+            if direct_lane:
+                if direct_lane["result"] == "win":
+                    score += 0.5
+                elif direct_lane["result"] in ("lose", "banned"):
+                    score -= 0.5
         if banned_mate:
             score = min(score, -9.9)
         if score >= 0.5:
@@ -2145,12 +2434,14 @@ def _extract_ocr_teams(text):
                     groups[gi][pos] = f"<{m.group(1)}> {groups[gi][pos]}"
             pending_clan_for = None
             continue
-        # Host suffix: "Name(Host)" / "Name (Host)".
-        line = re.sub(r"\s*\(\s*host\s*\)\s*$", "", line, flags=re.I)
+        # Host marker: "Name(Host)", also before the race word
+        # ("Mogis(Host) Random", photo Dec 23 2026) — strip anywhere.
+        line = re.sub(r"\s*\(\s*host\s*\)", "", line, flags=re.I)
         # "Name (Pending..)" — a joining player; without this strip
         # the whole line fails the name pattern and the player vanishes.
-        line = re.sub(r"\s*\(\s*pending\.*\s*\)\s*$", "", line, flags=re.I)
+        line = re.sub(r"\s*\(\s*pending\.*\s*\)", "", line, flags=re.I)
         line = re.sub(r"\s+pending\.+\s*$", "", line, flags=re.I)
+        line = re.sub(r"\s+", " ", line).strip()
         added = None
         # BattleTag form Name#1234 (anywhere in the line).
         for m in re.finditer(r"([A-Za-z][A-Za-z0-9_]{2,})#\d{3,}", line):
@@ -2209,6 +2500,28 @@ def teams_from_box_texts(texts):
     texts = list(texts or [])
     return [names_from_box_text(texts[0] if len(texts) > 0 else ""),
             names_from_box_text(texts[1] if len(texts) > 1 else "")]
+
+
+def box_occupancy_from_texts(texts):
+    """EMPTY / A.I. slot counts per team box (Josh's idea, Dec 23
+    2026): structural ground truth for occupancy. A 3-slot box
+    with 1 EMPTY expects 2 players; 2 names + 0 EMPTY means a
+    name was missed, not a 2-player team."""
+    out = []
+    for i in (0, 1):
+        text = (texts[i] if texts and len(texts) > i else "") or ""
+        empty = ai = 0
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if re.match(r"empty\b", line, re.I):
+                empty += 1
+            elif re.search(r"\b(a\.?i\.?|computer)\b", line, re.I):
+                ai += 1
+        empty = min(empty, 3)
+        ai = min(ai, 3 - empty)
+        out.append({"empty": empty, "ai": ai,
+                    "expected": 3 - empty - ai})
+    return out
 
 
 # OCR bounding boxes: TWO boxes, one per team panel, OCR'd
@@ -2385,6 +2698,15 @@ WATCH_FORCE_OCR_SECONDS = 30        # re-OCR anyway this often
 WATCH_SIGNATURE_W = 160
 WATCH_SIGNATURE_H = 90
 WATCH_CHANGE_RATIO = 0.001          # >0.1% samples strongly changed
+WATCH_SHRINK_CONFIRM_READS = 3      # identical weaker reads needed
+                                    # before a roster may shrink /
+                                    # lose an established name
+WATCH_PENDING_FORCE_OCR_SECONDS = 5  # re-OCR cadence while a weaker
+                                    # read awaits confirmation
+WATCH_CLEAR_LAG_SECONDS = 60        # roster kept, marked stale,
+                                    # after lobby gone (hop review)
+WATCH_GUARD_STALE_SECONDS = 120     # established roster expires
+                                    # with no confirming read
 
 
 def frame_signature(gray_pixels, width, height):
@@ -2426,20 +2748,174 @@ def frame_changed(a, b, ratio=WATCH_CHANGE_RATIO):
     return frame_change_ratio(a, b) > ratio
 
 
+def normalize_ocr_name(name):
+    return re.sub(r"[^a-z0-9]", "", strip_clan(str(name or "")).lower())
+
+
+def _edit_distance(a, b):
+    dp = [[i] + [0] * len(b) for i in range(len(a) + 1)]
+    for j in range(len(b) + 1):
+        dp[0][j] = j
+    for i in range(1, len(a) + 1):
+        for j in range(1, len(b) + 1):
+            dp[i][j] = min(dp[i - 1][j] + 1, dp[i][j - 1] + 1,
+                           dp[i - 1][j - 1] +
+                           (0 if a[i - 1] == b[j - 1] else 1))
+    return dp[len(a)][len(b)]
+
+
+def ocr_name_matches(name, target):
+    """Exact normalized match, or one OCR character off (4+ chars):
+    Jonas read as Jona5 must still count as self."""
+    a, b = normalize_ocr_name(name), normalize_ocr_name(target)
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    return len(b) >= 4 and abs(len(a) - len(b)) <= 1 and \
+        _edit_distance(a, b) <= 1
+
+
+def slots_from_box_text(text):
+    """Slot rows in order: {name, state player|empty|ai|unknown,
+    race} x3. Race = dropdown word on the name row."""
+    slots = []
+    for raw_line in str(text or "").splitlines():
+        if len(slots) >= 3:
+            break
+        line = re.sub(r"\s+", " ", re.sub(
+            r"\(\s*(host|pending\.+)\s*\)", " ",
+            raw_line.strip(), flags=re.I)).strip()
+        if not line:
+            continue
+        if re.match(r"empty\b", line, re.I):
+            slots.append({"name": None, "state": "empty",
+                          "race": None})
+            continue
+        if re.search(r"\b(a\.?i\.?|computer)\b", line, re.I) and \
+                not re.match(r"[A-Za-z][A-Za-z0-9_]{2,}\s+"
+                             r"(protoss|terran|zerg|random)$",
+                             line, re.I):
+            slots.append({"name": None, "state": "ai", "race": None})
+            continue
+        m = re.search(r"\b(protoss|terran|zerg|random)\s*$",
+                      line, re.I)
+        race = m.group(1).lower() if m else None
+        names = [n for g in _extract_ocr_teams(line) for n in g]
+        if names:
+            slots.append({"name": names[0], "state": "player",
+                          "race": race})
+    while len(slots) < 3:
+        slots.append({"name": None, "state": "unknown",
+                      "race": None})
+    return slots
+
+
+def slots_from_box_texts(texts):
+    texts = list(texts or [])
+    return [slots_from_box_text(texts[0] if texts else ""),
+            slots_from_box_text(texts[1] if len(texts) > 1 else "")]
+
+
+def teams_from_slots(slot_teams):
+    return [[s["name"] for s in slots
+             if s["state"] == "player" and s["name"]]
+            for slots in slot_teams]
+
+
+def slot_transition(prev_slot, next_slot):
+    if not prev_slot or prev_slot["state"] == "unknown":
+        return "filled"
+    if next_slot["state"] == "unknown":
+        return "unknown"
+    if prev_slot["state"] == "player" and \
+            next_slot["state"] == "empty":
+        return "left"
+    if prev_slot["state"] == "empty" and \
+            next_slot["state"] == "player":
+        return "joined"
+    if prev_slot["state"] == "player" and \
+            next_slot["state"] == "player":
+        return "same" if ocr_name_matches(
+            prev_slot["name"], next_slot["name"]) else "replaced"
+    return "same" if prev_slot["state"] == next_slot["state"] \
+        else "changed"
+
+
+def lobby_fingerprint(teams):
+    return ",".join(sorted(
+        n for n in (normalize_ocr_name(x)
+                    for team in (teams or []) for x in team) if n))
+
+
+HOP_HISTORY_CAP = 8
+HOP_HISTORY_EXPIRE_SECONDS = 600  # lobbies churn; 6/6 auto-starts
+
+
+def record_hop_history(history, entry, now=None):
+    """Bounded, deduped by fingerprint, expired dropped, newest
+    first. Mirrors recordHopHistory in docs/app.js."""
+    if now is None:
+        now = time.time()
+    fp = entry.get("fingerprint") or lobby_fingerprint(
+        entry.get("teams"))
+    prior = next((h for h in (history or [])
+                  if h["fingerprint"] == fp), None)
+    kept = [h for h in (history or [])
+            if h["fingerprint"] != fp and
+            now - h.get("last_seen_at", h.get("first_seen_at", 0)) <
+            HOP_HISTORY_EXPIRE_SECONDS]
+    merged = dict(prior or {}, **entry, fingerprint=fp,
+                  first_seen_at=(prior["first_seen_at"]
+                                 if prior else now),
+                  last_seen_at=now,
+                  visits=((prior.get("visits", 1) +
+                           (0 if entry.get("live") else 1))
+                          if prior else 1))
+    return [merged] + kept[:HOP_HISTORY_CAP - 1]
+
+
+def cross_check_feed_names(teams, feed_teams):
+    """Feed exact names correct OCR spellings on strong match
+    (>=3 fuzzy matches); otherwise no-op."""
+    feed_names = [n[0] if isinstance(n, (list, tuple)) else n
+                  for team in (feed_teams or []) for n in team if n]
+    if not feed_names:
+        return {"teams": teams, "corrections": 0}
+    matches = 0
+    corrected = []
+    for team in teams or []:
+        row = []
+        for name in team:
+            hit = next((f for f in feed_names
+                        if ocr_name_matches(name, f)), None)
+            if hit:
+                matches += 1
+                row.append(hit)
+            else:
+                row.append(name)
+        corrected.append(row)
+    if matches < 3:
+        return {"teams": teams, "corrections": 0}
+    corrections = sum(1 for i, team in enumerate(corrected)
+                      for j, name in enumerate(team)
+                      if name != teams[i][j])
+    return {"teams": corrected, "corrections": corrections}
+
+
 def orient_ocr_teams(teams, self_name):
     """[blockA, blockB] -> [Your team, Opponents]: the block
     containing your name is yours; otherwise first block assumed."""
-    self_key = (self_name or "").lower()
-
     def in_block(block):
-        return any(strip_clan(n).lower() == self_key for n in block)
+        return any(ocr_name_matches(n, self_name) for n in block)
 
-    if self_key and in_block(teams[1]) and not in_block(teams[0]):
+    if self_name and in_block(teams[1]) and not in_block(teams[0]):
         return [teams[1], teams[0]]
     return teams
 
 
-def watch_roster_decision(prev_key, groups, self_name, box_teams=False):
+def watch_roster_decision(prev_key, groups, self_name, box_teams=False,
+                          occupancy=None, slot_teams=None):
     """What one watch-mode OCR result should do. Pure; mirrors
     watchRosterDecision in docs/app.js.
       apply / unchanged / no-lobby (never wipe) / unusable (don't guess)
@@ -2460,7 +2936,7 @@ def watch_roster_decision(prev_key, groups, self_name, box_teams=False):
         self_key = (self_name or "").lower()
         def has_self_b(block):
             return bool(self_key) and any(
-                strip_clan(n).lower() == self_key for n in block)
+                ocr_name_matches(n, self_name) for n in block)
         if any(len(b) > 3 for b in blocks):
             return {"action": "unusable", "reason": "oversized",
                     "key": None, "teams": None, "names": names}
@@ -2470,19 +2946,33 @@ def watch_roster_decision(prev_key, groups, self_name, box_teams=False):
         if len(names) < 2:
             return {"action": "no-lobby", "reason": None, "key": None,
                     "teams": None, "names": names}
-        teams = orient_ocr_teams(blocks, self_key)
+        teams = orient_ocr_teams(blocks, self_name)
+        oriented_slots = None
+        if slot_teams:
+            oriented_slots = ([slot_teams[1], slot_teams[0]]
+                              if teams[0] is blocks[1]
+                              else slot_teams)
         key = "|".join(",".join(strip_clan(n).lower() for n in block)
                        for block in teams)
+        # EMPTY-slot ground truth: fewer names than expected in a
+        # box = incomplete read, not a smaller team. Guard holds
+        # established roster / confirms repeated partial reads.
+        if occupancy and key != prev_key and any(
+                occupancy[i] and len(blocks[i]) < occupancy[i]["expected"]
+                for i in (0, 1)):
+            return {"action": "partial", "reason": "incomplete-box",
+                    "key": key, "teams": teams, "names": names,
+                    "occupancy": occupancy, "slots": oriented_slots}
         return {"action": "unchanged" if key == prev_key else "apply",
                 "reason": None, "key": key, "teams": teams,
-                "names": names}
+                "names": names, "slots": oriented_slots}
     clean = [g for g in (groups or []) if g]
     names = [n for g in clean for n in g][:12]
     self_key = (self_name or "").lower()
 
     def has_self(block):
         return bool(self_key) and any(
-            strip_clan(n).lower() == self_key for n in block)
+            ocr_name_matches(n, self_name) for n in block)
 
     if len(clean) >= 2:
         blocks = [clean[-2], clean[-1]]
@@ -2492,7 +2982,7 @@ def watch_roster_decision(prev_key, groups, self_name, box_teams=False):
         if any(len(b) > 3 for b in blocks):
             return {"action": "unusable", "reason": "oversized",
                     "key": None, "teams": None, "names": names}
-        teams = orient_ocr_teams(blocks, self_key)
+        teams = orient_ocr_teams(blocks, self_name)
     elif len(clean) == 1:
         group = clean[0]
         if has_self(group) and 2 <= len(group) <= 3:
@@ -2514,6 +3004,152 @@ def watch_roster_decision(prev_key, groups, self_name, box_teams=False):
                    for block in teams)
     return {"action": "unchanged" if key == prev_key else "apply",
             "reason": None, "key": key, "teams": teams, "names": names}
+
+
+def create_watch_guard():
+    return {"applied_teams": None, "applied_key": None,
+            "applied_at": None, "applied_slots": None,
+            "stale_since": None, "pending_key": None,
+            "pending_count": 0, "unusable_count": 0}
+
+
+def guard_watch_decision(guard, decision, now=None):
+    """Regression guard (Josh, Dec 23 2026: static full lobby,
+    watch re-OCR'd and the roster shrank). Mirrors
+    guardWatchDecision in docs/app.js.
+      - Growth (superset) and same-set changes (team switches)
+        apply immediately.
+      - A read losing an established name (shrink / removal /
+        name degrading into a different read) must repeat
+        identically WATCH_SHRINK_CONFIRM_READS times; until then
+        action "hold" keeps the established roster. Caller
+        re-OCRs faster while pending, so genuine leaves still
+        register within seconds.
+      - >=2 brand-new names = genuine lobby change: applies at
+        once. One-for-one replacement still confirms.
+      - no-lobby / sustained unusable: roster kept visibly
+        stale for WATCH_CLEAR_LAG_SECONDS (lobby-hop review),
+        then clear. Re-entering within lag updates normally;
+        game-start auto-off overrides the lag (caller resets).
+      - It also expires
+        after WATCH_GUARD_STALE_SECONDS with no confirming
+        (unchanged/apply) read — never stale-forever. Watch
+        stop / game-start auto-off reset the guard (caller)."""
+    if now is None:
+        now = time.time()
+
+    def clear_guard():
+        guard.update(applied_teams=None, applied_key=None,
+                     applied_at=None, applied_slots=None,
+                     stale_since=None, pending_key=None,
+                     pending_count=0, unusable_count=0)
+
+    def stale_or_clear(dec):
+        if not guard["applied_teams"]:
+            clear_guard()
+            return dec
+        if guard.get("stale_since") is None:
+            guard["stale_since"] = now
+        if now - guard["stale_since"] >= WATCH_CLEAR_LAG_SECONDS:
+            clear_guard()
+            return dict(dec, action="clear", reason="lag-expired")
+        return {"action": "stale", "reason": dec.get("reason"),
+                "key": guard["applied_key"],
+                "teams": guard["applied_teams"],
+                "slots": guard.get("applied_slots"),
+                "names": [n for b in guard["applied_teams"]
+                          for n in b],
+                "read_names": dec.get("names") or [],
+                "stale_since": guard["stale_since"],
+                "clear_at": guard["stale_since"] +
+                WATCH_CLEAR_LAG_SECONDS}
+
+    if not decision or decision["action"] == "no-lobby":
+        return stale_or_clear(decision or
+                              {"action": "no-lobby",
+                               "reason": None, "names": []})
+    if decision["action"] == "unusable":
+        guard.update(pending_key=None, pending_count=0)
+        guard["unusable_count"] = guard.get("unusable_count", 0) + 1
+        if guard["unusable_count"] >= WATCH_SHRINK_CONFIRM_READS:
+            return stale_or_clear(decision)
+        return decision
+    guard["unusable_count"] = 0
+    guard["stale_since"] = None  # back in a lobby: lag cancelled
+    if decision["action"] == "unchanged":
+        guard.update(pending_key=None, pending_count=0,
+                     applied_at=now)
+        return decision
+    if guard["applied_teams"] and guard.get("applied_at") is not None \
+            and now - guard["applied_at"] > WATCH_GUARD_STALE_SECONDS:
+        clear_guard()  # stale established roster: new session
+    if decision["action"] == "partial":
+        # Incomplete box read (names < 3 - EMPTY - A.I.): never
+        # apply on first sight; identical partial reads confirm
+        # after WATCH_SHRINK_CONFIRM_READS.
+        if guard["pending_key"] == decision["key"]:
+            guard["pending_count"] += 1
+        else:
+            guard["pending_key"] = decision["key"]
+            guard["pending_count"] = 1
+        if guard["pending_count"] >= WATCH_SHRINK_CONFIRM_READS:
+            guard.update(applied_teams=decision["teams"],
+                         applied_key=decision["key"],
+                         applied_at=now,
+                         applied_slots=decision.get("slots"),
+                         pending_key=None, pending_count=0)
+            return dict(decision, action="apply", reason=None)
+        if guard["applied_teams"]:
+            return {"action": "hold", "reason": "incomplete-box",
+                    "key": guard["applied_key"],
+                    "teams": guard["applied_teams"],
+                    "names": [n for b in guard["applied_teams"]
+                              for n in b],
+                    "pending_key": guard["pending_key"],
+                    "pending_count": guard["pending_count"],
+                    "slots": guard.get("applied_slots"),
+                    "read_names": decision["names"]}
+        return dict(decision, pending_count=guard["pending_count"])
+    # decision action == "apply"
+    def name_set(teams):
+        return {strip_clan(n).lower()
+                for block in (teams or []) for n in block}
+
+    applied = guard["applied_teams"]
+    if not applied:
+        guard.update(applied_teams=decision["teams"],
+                     applied_key=decision["key"], applied_at=now,
+                     applied_slots=decision.get("slots"),
+                     pending_key=None, pending_count=0)
+        return decision
+    applied_names = name_set(applied)
+    new_names = name_set(decision["teams"])
+    loses_name = bool(applied_names - new_names)
+    gained = len(new_names - applied_names)
+    if not loses_name or gained >= 2:
+        guard.update(applied_teams=decision["teams"],
+                     applied_key=decision["key"], applied_at=now,
+                     applied_slots=decision.get("slots"),
+                     pending_key=None, pending_count=0)
+        return decision
+    if guard["pending_key"] == decision["key"]:
+        guard["pending_count"] += 1
+    else:
+        guard["pending_key"] = decision["key"]
+        guard["pending_count"] = 1
+    if guard["pending_count"] >= WATCH_SHRINK_CONFIRM_READS:
+        guard.update(applied_teams=decision["teams"],
+                     applied_key=decision["key"], applied_at=now,
+                     applied_slots=decision.get("slots"),
+                     pending_key=None, pending_count=0)
+        return decision
+    return {"action": "hold", "reason": "regression-guard",
+            "key": guard["applied_key"], "teams": guard["applied_teams"],
+            "names": [n for b in guard["applied_teams"] for n in b],
+            "pending_key": guard["pending_key"],
+            "pending_count": guard["pending_count"],
+            "slots": guard.get("applied_slots"),
+            "read_names": decision["names"]}
 
 
 def feed_should_yield_to_watch(watch_active, watch_has_roster):
@@ -2636,6 +3272,19 @@ def main():
     screen_status = tk.StringVar(value="")
     tk.Label(root, textvariable=screen_status, anchor="w", fg="#1f6feb",
              font=("Segoe UI", 9, "bold")).pack(fill="x", padx=8)
+    ocr_debug_var = tk.BooleanVar(value=False)
+    tk.Checkbutton(screen_row, text="🐛 OCR debug",
+                   variable=ocr_debug_var).pack(side="left", padx=4)
+    ocr_debug_text = tk.StringVar(value="")
+    tk.Label(root, textvariable=ocr_debug_text, anchor="w",
+             justify="left", fg="#666",
+             font=("Consolas", 8)).pack(fill="x", padx=8)
+    hop_history_var = tk.StringVar(value="")
+    tk.Label(root, textvariable=hop_history_var, anchor="w",
+             justify="left", fg="#555",
+             font=("Segoe UI", 9)).pack(fill="x", padx=8)
+    hop_history = [[]]       # capped/deduped lobby hops
+    slot_race_by_name = [{}]  # normalized name -> selected race
 
     verdict_var = tk.StringVar(
         value="No roster yet — turn Scanning on and join a public "
@@ -2710,6 +3359,22 @@ def main():
         """Progressive render of RosterScout snapshot entries."""
         grouped, seen, seen_sections = {}, set(), set()
         section_no = 0
+        # Direct opponent row: opponent in your slot, only when
+        # slot order is known (lobby feed / watch OCR).
+        slot_order_known = roster_source[0] in ("lobby", "watch")
+        self_name_early = self_name_from_battletag(battletag_var.get())
+        direct_key = None
+        if slot_order_known:
+            mine_entries = [e for e in entries
+                            if e["label"] == "Your team"]
+            opp_entries = [e for e in entries
+                           if e["label"] == "Opponents"]
+            idx_self = next(
+                (i for i, e in enumerate(mine_entries)
+                 if strip_clan(e["raw"]).lower()
+                 == self_name_early.lower()), None)
+            if idx_self is not None and idx_self < len(opp_entries):
+                direct_key = opp_entries[idx_self]["key"]
         for idx, (kind, e) in enumerate(roster_display_rows(entries)):
             if kind == "section":
                 # Header/divider between Your team and Opponents. Not a
@@ -2730,6 +3395,8 @@ def main():
             p = dict(e["data"] or {"name": e["raw"], "query": e["raw"],
                                    "found": None, "pending": True})
             p["banned"] = bool(e.get("banned"))
+            p["slot_race"] = slot_race_by_name[0].get(
+                normalize_ocr_name(e["raw"]))
             # "Played with before" prior-encounter flag (history.json).
             p["seen_flag"] = scout.history.flag_for(
                 e["raw"], e.get("handle"), current_session[0])
@@ -2744,16 +3411,23 @@ def main():
                 recent_w = (f"{p['recent_win_pct']}% "
                             f"({p['recent_wins']}/{p['recent_games']})")
             arcade_games = p.get("arcade_ds_games")
+            is_direct = e["key"] == direct_key
+            is_teammate = e["label"] == "Your team" and \
+                strip_clan(e["raw"]).lower() != self_name_early.lower()
+            flags = player_flags(p, is_teammate)
+            if is_direct:
+                flags = ["🎯 direct opponent"] + flags
             values = ("Unknown" if e["label"] == TEAMS_UNKNOWN_LABEL
                       else e["label"],
-                      ("⛔ " if p["banned"] else "")
+                      ("🎯 " if is_direct else "")
+                      + ("⛔ " if p["banned"] else "")
                       + (p.get("name") or p.get("query", "?")),
                       r if r is not None else "—", p.get("position") or "—",
                       p.get("winrate") or "—", recent_w,
                       p.get("games") or "—",
                       f"{arcade_games:,}" if arcade_games is not None else "—",
                       p.get("main_commander") or "—",
-                      form, "; ".join(player_flags(p)))
+                      form, "; ".join(flags))
             iid = row_iids.get(e["key"])
             if iid and tree.exists(iid):
                 tree.item(iid, values=values, tags=(tag,))
@@ -2776,7 +3450,7 @@ def main():
         # API) never gets a bogus team average.
         self_name = self_name_from_battletag(battletag_var.get())
         alert_tracker.self_name = self_name.lower()
-        text = roster_verdict(grouped, self_name)
+        text = roster_verdict(grouped, self_name, slot_order_known)
         pending = sum(1 for e in entries if e["stage"] == "pending")
         fast = sum(1 for e in entries if e["stage"] == "fast")
         if pending:
@@ -3323,7 +3997,8 @@ def main():
     # ---- persistent screen watch (worker thread; GUI via after) ----
     screen_watch = {"on": False, "stop": threading.Event(),
                     "has_roster": False, "applied_key": None,
-                    "session": None, "last_action": None}
+                    "session": None, "last_action": None,
+                    "guard": create_watch_guard()}
 
     def apply_watch_decision(decision):
         when = time.strftime("%H:%M:%S")
@@ -3333,6 +4008,25 @@ def main():
                 alert_tracker.reset()
             screen_watch["has_roster"] = True
             screen_watch["applied_key"] = decision["key"]
+            slot_race_by_name[0] = {
+                normalize_ocr_name(slot["name"]): slot["race"]
+                for slots in decision.get("slots") or []
+                for slot in slots
+                if slot["state"] == "player" and slot["race"]}
+            full = len(decision["names"]) >= 6
+            hop_history[0] = record_hop_history(
+                hop_history[0],
+                {"teams": decision["teams"], "live": True,
+                 "full": full,
+                 "state": "full — countdown/starting"
+                 if full else "forming",
+                 "verdict": verdict_var.get()})
+            hop_history_var.set(
+                "🧭 Lobby hops (last 8):\n" + "\n".join(
+                    f"• {h['state']} · "
+                    + ", ".join(strip_clan(n)
+                                for t in h["teams"] for n in t)
+                    for h in hop_history[0]))
             named = {"Your team": decision["teams"][0],
                      "Opponents": decision["teams"][1]}
             current_session[0] = screen_watch["session"]
@@ -3352,6 +4046,37 @@ def main():
                 f"👁 Watching — roster updated {when} "
                 f"({len(decision['names'])} players). Fix OCR "
                 "misreads in the manual box; watch keeps updating.")
+        elif decision["action"] == "stale":
+            remain = max(0, int(decision["clear_at"] - time.time()))
+            screen_status.set(
+                f"👁 Watching — lobby gone, keeping last roster "
+                f"({len(decision['names'])} players) for review; "
+                f"clears in ~{remain}s unless you enter a lobby.")
+            stale_since = decision["stale_since"]
+
+            def expire_stale():
+                if screen_watch["guard"].get("stale_since") != \
+                        stale_since:
+                    return
+                screen_watch["guard"] = create_watch_guard()
+                screen_watch["has_roster"] = False
+                screen_watch["applied_key"] = None
+                screen_watch["session"] = None
+                roster.clear()
+                roster_source[0] = "none"
+                screen_status.set(
+                    "👁 Watching — stale roster cleared.")
+            root.after(max(0, int(
+                (decision["clear_at"] - time.time()) * 1000)),
+                expire_stale)
+        elif decision["action"] == "clear":
+            screen_watch["has_roster"] = False
+            screen_watch["applied_key"] = None
+            screen_watch["session"] = None
+            roster.clear()
+            roster_source[0] = "none"
+            screen_status.set(
+                "👁 Watching — stale roster cleared.")
         elif decision["action"] == "no-lobby":
             self_absent = decision.get("reason") == "self-absent"
             if screen_watch["has_roster"]:
@@ -3378,6 +4103,34 @@ def main():
                     "feed still works." if self_absent else
                     "👁 Watching — no lobby roster seen yet. Keep "
                     "the Direct Strike lobby visible on screen.")
+        elif decision["action"] == "partial":
+            if screen_watch["last_action"] != \
+                    ("partial", decision.get("key")):
+                screen_status.set(
+                    f"👁 Watching — read {len(decision['names'])} "
+                    f"names at {when}, but a team box has no EMPTY "
+                    "slot for the missing player, so the read "
+                    "looks incomplete. Re-checking before "
+                    "applying a partial roster.")
+            screen_watch["last_action"] = \
+                ("partial", decision.get("key"))
+            return
+        elif decision["action"] == "hold":
+            # Weaker read than the established roster: keep the
+            # roster, re-OCR soon to confirm or refute.
+            if screen_watch["last_action"] != \
+                    ("hold", decision.get("pending_key")):
+                screen_status.set(
+                    f"👁 Watching — read "
+                    f"{len(decision.get('read_names') or [])} names "
+                    f"at {when}, fewer/different than the "
+                    f"established {len(decision['names'])}-player "
+                    "roster, so nothing was applied yet. "
+                    "Re-checking to confirm before shrinking the "
+                    "roster (OCR reads vary on a static lobby).")
+            screen_watch["last_action"] = \
+                ("hold", decision.get("pending_key"))
+            return
         elif decision["action"] == "unusable" \
                 and screen_watch["last_action"] != (
                     decision["action"], decision.get("reason")):
@@ -3401,6 +4154,7 @@ def main():
         screen_watch["on"] = False
         screen_watch["has_roster"] = False
         screen_watch["applied_key"] = None
+        screen_watch["guard"] = create_watch_guard()
         screen_watch_button.configure(
             text="👁 Watch my screen", bg="#6e7781",
             activebackground="#6e7781")
@@ -3428,7 +4182,11 @@ def main():
                 crops = [crop_image_to_region(img, b) for b in boxes]
                 signatures = [image_signature(c) for c in crops]
                 now = time.time()
-                forced = now - last_ocr_at >= WATCH_FORCE_OCR_SECONDS
+                guard_pending = screen_watch["guard"]["pending_count"] > 0
+                force_seconds = (WATCH_PENDING_FORCE_OCR_SECONDS
+                                 if guard_pending
+                                 else WATCH_FORCE_OCR_SECONDS)
+                forced = now - last_ocr_at >= force_seconds
                 changed = signatures_changed(signatures, last_signatures)
                 if forced or any(changed):
                     texts = list(box_texts)
@@ -3444,12 +4202,27 @@ def main():
                             screen_watch["applied_key"],
                             teams_from_box_texts(texts),
                             strip_clan(battletag_var.get()),
-                            box_teams=True)
+                            box_teams=True,
+                            occupancy=box_occupancy_from_texts(texts),
+                            slot_teams=slots_from_box_texts(texts))
                     else:
                         decision = watch_roster_decision(
                             screen_watch["applied_key"],
                             _extract_ocr_teams(texts[0]),
                             strip_clan(battletag_var.get()))
+                    decision = guard_watch_decision(
+                        screen_watch["guard"], decision)
+                    if ocr_debug_var.get():
+                        debug_text = (
+                            f"boxes: {regions}\n"
+                            f"decision: {decision['action']}"
+                            f" ({decision.get('reason')})\n"
+                            + "\n".join(
+                                f"--- box {i + 1} raw ---\n{t}"
+                                for i, t in enumerate(texts)
+                                if t is not None))
+                        root.after(0, ocr_debug_text.set,
+                                   debug_text[:2000])
                     if not stop.is_set():
                         root.after(0, apply_watch_decision, decision)
             except Exception as e:
@@ -3674,6 +4447,7 @@ def main():
         screen_watch["has_roster"] = False
         screen_watch["applied_key"] = None
         screen_watch["last_action"] = None
+        screen_watch["guard"] = create_watch_guard()
         screen_watch_button.configure(
             text="⏹ Stop watching my screen", bg="#1a7f37",
             activebackground="#1a7f37")
