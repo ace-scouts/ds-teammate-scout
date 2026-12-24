@@ -758,6 +758,86 @@ const WATCH_SIGNATURE_W = 160;        // downscaled signature size
 const WATCH_SIGNATURE_H = 90;
 const WATCH_CHANGE_RATIO = 0.001;     // >0.1% of samples strongly
                                       // changed = worth an OCR
+/* OCR bounding box: only the lobby roster panel is OCR'd, never the
+ * whole frame — menu tabs (top), the Settings panel (right), Premium
+ * Content, and the bottom buttons are name-shaped chrome that OCR
+ * happily reads as players (live-tested Dec 22, 2026). The default
+ * fractions are estimated from Josh's Dec 22 lobby photos. CAUTION:
+ * those phone photos were not centered and crop the right side, so
+ * panel edges measured in the photo overestimate width in a true
+ * full frame — the Settings panel likely starts well left of where
+ * it appears in the photo. The default is therefore deliberately
+ * conservative/narrow: it covers the Team headers, names, and race
+ * dropdowns, and stays safely left of Settings, below the top tabs,
+ * and above the bottom buttons. It is a photo-derived estimate
+ * pending calibration against a true full-screen capture; tweak
+ * this ONE constant to recalibrate. Fractions, not pixels, so
+ * resolution/window-size changes keep working.
+ * null region = full frame (only when the user explicitly picks it).
+ * Users can drag a custom box over a preview; it persists. */
+const DEFAULT_OCR_REGION = { x: 0.02, y: 0.14, w: 0.68, h: 0.56 };
+const OCR_REGION_MIN = 0.03; // smallest usable box edge (fraction)
+function normalizeOcrRegion(region) {
+  // -> {x,y,w,h} fractions clamped inside the frame, or null for
+  // full-frame / invalid input. A box covering (nearly) everything
+  // is full frame, represented as null.
+  if (!region || typeof region !== "object") return null;
+  const nums = [region.x, region.y, region.w, region.h].map(Number);
+  if (nums.some((n) => !Number.isFinite(n))) return null;
+  let [x, y, w, h] = nums;
+  x = Math.min(Math.max(x, 0), 1 - OCR_REGION_MIN);
+  y = Math.min(Math.max(y, 0), 1 - OCR_REGION_MIN);
+  w = Math.min(Math.max(w, OCR_REGION_MIN), 1 - x);
+  h = Math.min(Math.max(h, OCR_REGION_MIN), 1 - y);
+  if (x <= 0.001 && y <= 0.001 && w >= 0.998 && h >= 0.998) return null;
+  const round = (n) => Math.round(n * 10000) / 10000;
+  return { x: round(x), y: round(y), w: round(w), h: round(h) };
+}
+function ocrRegionPixels(region, width, height) {
+  // Fractions -> source pixel rect {sx,sy,sw,sh}; null region (or an
+  // invalid one) = the full frame. Null only on bad frame dims.
+  width = Math.floor(Number(width));
+  height = Math.floor(Number(height));
+  if (!Number.isFinite(width) || !Number.isFinite(height) ||
+      width < 1 || height < 1) return null;
+  const r = normalizeOcrRegion(region);
+  if (!r) return { sx: 0, sy: 0, sw: width, sh: height };
+  const sx = Math.min(width - 1, Math.floor(r.x * width));
+  const sy = Math.min(height - 1, Math.floor(r.y * height));
+  const right = Math.min(width, Math.max(sx + 1,
+                                         Math.ceil((r.x + r.w) * width - 1e-9)));
+  const bottom = Math.min(height, Math.max(sy + 1,
+                                           Math.ceil((r.y + r.h) * height - 1e-9)));
+  return { sx, sy, sw: right - sx, sh: bottom - sy };
+}
+function ocrRegionFromDrag(a, b) {
+  // Two drag corners in frame fractions (any order) -> region/null.
+  if (!a || !b) return null;
+  const clamp01 = (n) => Math.min(1, Math.max(0, Number(n)));
+  const x1 = clamp01(a.x), y1 = clamp01(a.y);
+  const x2 = clamp01(b.x), y2 = clamp01(b.y);
+  if ([x1, y1, x2, y2].some((n) => !Number.isFinite(n))) return null;
+  return normalizeOcrRegion({
+    x: Math.min(x1, x2), y: Math.min(y1, y2),
+    w: Math.abs(x2 - x1), h: Math.abs(y2 - y1),
+  });
+}
+function ocrRegionEquals(a, b) {
+  const ra = normalizeOcrRegion(a);
+  const rb = normalizeOcrRegion(b);
+  if (!ra || !rb) return ra === rb;
+  return ra.x === rb.x && ra.y === rb.y && ra.w === rb.w && ra.h === rb.h;
+}
+function ocrRegionLabel(region) {
+  const r = normalizeOcrRegion(region);
+  if (!r) return "OCR box: full frame (menu/settings text can read " +
+                 "as players — the default lobby box is safer)";
+  const pct = (n) => `${Math.round(n * 100)}%`;
+  const kind = ocrRegionEquals(r, DEFAULT_OCR_REGION)
+    ? "default lobby box" : "custom box";
+  return `OCR box: ${kind} — left ${pct(r.x)}–${pct(r.x + r.w)}, ` +
+         `top ${pct(r.y)}–${pct(r.y + r.h)} of the frame`;
+}
 function displayMediaConstraints() {
   return {
     video: { displaySurface: "window", frameRate: { ideal: 5, max: 10 } },
@@ -1547,6 +1627,16 @@ if (typeof document !== "undefined") {
   // Remembered screen-watch preference: the share picker itself can
   // never be pre-armed (platform rule), but one click re-arms.
   config.watch_preferred = configBool(config, "watch_preferred", false);
+  // OCR bounding box: default lobby box ON out of the box (derived
+  // from real lobby photos — no setup needed). A stored null means
+  // the user explicitly chose full frame; a stored object is their
+  // dragged custom box; anything invalid falls back to the default.
+  if (!("ocr_region" in config)) {
+    config.ocr_region = { ...DEFAULT_OCR_REGION };
+  } else if (config.ocr_region !== null) {
+    config.ocr_region = normalizeOcrRegion(config.ocr_region) ||
+      { ...DEFAULT_OCR_REGION };
+  }
   config.proxy = config.proxy || ""; // "" = auto-detect
   const saveConfig = () => configStore.save(config);
   saveConfig(); // persist defaults/migration (opt-in scanning)
@@ -1939,6 +2029,15 @@ if (typeof document !== "undefined") {
     screenScan: $("screen-scan"), screenWatch: $("screen-watch"),
     screenScanHint: $("screen-scan-hint"),
     screenScanStatus: $("screen-scan-status"),
+    ocrRegionSet: $("ocr-region-set"),
+    ocrRegionReset: $("ocr-region-reset"),
+    ocrRegionStatus: $("ocr-region-status"),
+    ocrRegionPanel: $("ocr-region-panel"),
+    ocrRegionPreview: $("ocr-region-preview"),
+    ocrRegionBox: $("ocr-region-box"),
+    ocrRegionDefault: $("ocr-region-default"),
+    ocrRegionFull: $("ocr-region-full"),
+    ocrRegionDone: $("ocr-region-done"),
     proxy: $("proxy"), proxySave: $("proxy-save"),
     proxyReset: $("proxy-reset"), banDialog: $("ban-dialog"),
     banEntries: $("ban-entries"), banAddName: $("ban-add-name"),
@@ -2366,6 +2465,216 @@ if (typeof document !== "undefined") {
   let screenScanGeneration = 0; // invalidates a timed-out picker
   let watchState = null;        // persistent watch state, when active
   let watchGeneration = 0;      // invalidates a timed-out watch picker
+  let regionBusy = false;       // OCR-box preview capture in flight
+  let regionPreviewLive = false; // preview shows the watch video
+
+  // ---------------------------------------------------------- OCR box
+  /* Watch/scan OCR and change detection operate ONLY inside
+   * config.ocr_region (default lobby box; null = full frame).
+   * Paste/drop deliberately OCRs the whole image: a screenshot may
+   * already be cropped to the roster, and applying frame fractions
+   * to it would cut names off. */
+  function applyOcrRegionUi() {
+    if (els.ocrRegionStatus) {
+      els.ocrRegionStatus.textContent =
+        "🎯 " + ocrRegionLabel(config.ocr_region) +
+        ". Paste/drop screenshots are read whole.";
+    }
+    positionOcrRegionBox(config.ocr_region);
+  }
+  function positionOcrRegionBox(region) {
+    if (!els.ocrRegionBox) return;
+    const r = normalizeOcrRegion(region) || { x: 0, y: 0, w: 1, h: 1 };
+    els.ocrRegionBox.style.left = `${r.x * 100}%`;
+    els.ocrRegionBox.style.top = `${r.y * 100}%`;
+    els.ocrRegionBox.style.width = `${r.w * 100}%`;
+    els.ocrRegionBox.style.height = `${r.h * 100}%`;
+  }
+  function setOcrRegion(region, message) {
+    config.ocr_region = normalizeOcrRegion(region);
+    saveConfig();
+    applyOcrRegionUi();
+    if (watchState) {
+      // Re-read immediately under the new box; the old signature was
+      // computed over different pixels and must not gate this.
+      watchState.lastSignature = null;
+      watchState.lastOcrAt = 0;
+      watchState.lastCheckAt = 0;
+      maybeWatchOcr(watchState);
+    }
+    if (message) setScreenScanStatus(message);
+  }
+  function cropCanvasToRegion(source) {
+    const rect = ocrRegionPixels(config.ocr_region,
+                                 source.width, source.height);
+    if (!rect) return source;
+    if (rect.sx === 0 && rect.sy === 0 &&
+        rect.sw === source.width && rect.sh === source.height) {
+      return source;
+    }
+    const canvas = document.createElement("canvas");
+    canvas.width = rect.sw;
+    canvas.height = rect.sh;
+    canvas.getContext("2d").drawImage(
+      source, rect.sx, rect.sy, rect.sw, rect.sh, 0, 0, rect.sw, rect.sh);
+    return canvas;
+  }
+  function closeOcrRegionPanel() {
+    if (!els.ocrRegionPanel) return;
+    els.ocrRegionPanel.hidden = true;
+    // Detach preview media (keep the box overlay element). A live
+    // watch video keeps its stream; it just leaves the DOM.
+    [...els.ocrRegionPreview.children].forEach((child) => {
+      if (child !== els.ocrRegionBox) child.remove();
+    });
+    regionPreviewLive = false;
+  }
+  function openOcrRegionPanel(media) {
+    closeOcrRegionPanel();
+    els.ocrRegionPreview.prepend(media);
+    els.ocrRegionPanel.hidden = false;
+    applyOcrRegionUi();
+    els.ocrRegionPanel.scrollIntoView(
+      { behavior: "smooth", block: "nearest" });
+  }
+  async function capturePreviewCanvas() {
+    // One frame for the box preview when watch isn't running.
+    const stream = await requestDisplayStream();
+    try {
+      const video = document.createElement("video");
+      video.muted = true;
+      video.playsInline = true;
+      video.srcObject = stream;
+      await video.play();
+      await Promise.race([
+        video.requestVideoFrameCallback
+          ? new Promise((resolve) =>
+              video.requestVideoFrameCallback(resolve))
+          : new Promise((resolve) => setTimeout(resolve, 300)),
+        new Promise((_, reject) => setTimeout(() => reject(new Error(
+          "no frame arrived from the shared window (is it " +
+          "minimized?)")), 5000)),
+      ]);
+      if (!video.videoWidth || !video.videoHeight) {
+        throw new Error("shared window produced an empty frame");
+      }
+      const canvas = document.createElement("canvas");
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      canvas.getContext("2d").drawImage(video, 0, 0);
+      video.srcObject = null;
+      return canvas;
+    } finally {
+      stream.getTracks().forEach((track) => track.stop());
+    }
+  }
+  async function openOcrRegionSetter() {
+    if (regionBusy) return;
+    if (watchState) {
+      // Live preview straight from the watch stream.
+      regionPreviewLive = true;
+      openOcrRegionPanel(watchState.video);
+      setScreenScanStatus(
+        "🎯 Drag a box around the lobby roster, then Done. " +
+        ocrRegionLabel(config.ocr_region) + ".");
+      return;
+    }
+    if (screenScanBusy) {
+      setScreenScanStatus("📷 A screen scan is already running — " +
+                          "wait for it to finish, then set the box.");
+      return;
+    }
+    if (!navigator.mediaDevices ||
+        !navigator.mediaDevices.getDisplayMedia) {
+      setScreenScanStatus(
+        "🎯 Screen capture isn't available in this browser, so the " +
+        "box can't be previewed here. The default lobby box still " +
+        "applies to watch/scan where capture works.");
+      return;
+    }
+    regionBusy = true;
+    els.ocrRegionSet.disabled = true;
+    setScreenScanStatus(
+      "🎯 Opening screen picker — pick your StarCraft II window " +
+      "to preview the OCR box…");
+    try {
+      const canvas = await capturePreviewCanvas();
+      openOcrRegionPanel(canvas);
+      setScreenScanStatus(
+        "🎯 Drag a box around the lobby roster, then Done. " +
+        ocrRegionLabel(config.ocr_region) + ".");
+    } catch (e) {
+      console.warn("[ocr-region] preview capture failed", e);
+      setScreenScanStatus(screenCaptureErrorText(e));
+    } finally {
+      regionBusy = false;
+      els.ocrRegionSet.disabled = false;
+    }
+  }
+  if (els.ocrRegionSet) {
+    els.ocrRegionSet.addEventListener("click", openOcrRegionSetter);
+    els.ocrRegionReset.addEventListener("click", () => {
+      setOcrRegion({ ...DEFAULT_OCR_REGION },
+        "🎯 OCR box reset to the default lobby box.");
+    });
+    els.ocrRegionDefault.addEventListener("click", () => {
+      setOcrRegion({ ...DEFAULT_OCR_REGION },
+        "🎯 Using the default lobby box.");
+    });
+    els.ocrRegionFull.addEventListener("click", () => {
+      setOcrRegion(null,
+        "🎯 OCR box off — full frame. Menu/settings text can read " +
+        "as players; the default lobby box is safer.");
+    });
+    els.ocrRegionDone.addEventListener("click", () => {
+      closeOcrRegionPanel();
+      setScreenScanStatus("🎯 " + ocrRegionLabel(config.ocr_region) +
+                          " — saved.");
+    });
+    // Drag on the preview: pointer fractions -> region, live overlay,
+    // saved on release (and applied to a running watch at once).
+    let dragStart = null;
+    const previewFraction = (e) => {
+      const rect = els.ocrRegionPreview.getBoundingClientRect();
+      return {
+        x: (e.clientX - rect.left) / Math.max(1, rect.width),
+        y: (e.clientY - rect.top) / Math.max(1, rect.height),
+      };
+    };
+    els.ocrRegionPreview.addEventListener("pointerdown", (e) => {
+      dragStart = previewFraction(e);
+      els.ocrRegionPreview.setPointerCapture(e.pointerId);
+      positionOcrRegionBox(ocrRegionFromDrag(dragStart, dragStart));
+      e.preventDefault();
+    });
+    els.ocrRegionPreview.addEventListener("pointermove", (e) => {
+      if (!dragStart) return;
+      positionOcrRegionBox(
+        ocrRegionFromDrag(dragStart, previewFraction(e)));
+    });
+    const finishDrag = (e) => {
+      if (!dragStart) return;
+      const end = previewFraction(e);
+      const region = ocrRegionFromDrag(dragStart, end);
+      const tooSmall = Math.abs(end.x - dragStart.x) < OCR_REGION_MIN ||
+        Math.abs(end.y - dragStart.y) < OCR_REGION_MIN;
+      dragStart = null;
+      if (region && !tooSmall) {
+        setOcrRegion(region,
+          "🎯 Custom OCR box saved — " + ocrRegionLabel(region) + ".");
+      } else {
+        applyOcrRegionUi(); // too small / full-frame drag: keep prior
+        setScreenScanStatus(
+          "🎯 That drag was too small to be a box — keeping " +
+          ocrRegionLabel(config.ocr_region).toLowerCase() + ".");
+      }
+    };
+    els.ocrRegionPreview.addEventListener("pointerup", finishDrag);
+    els.ocrRegionPreview.addEventListener("pointercancel", () => {
+      dragStart = null;
+      applyOcrRegionUi();
+    });
+  }
 
   async function requestDisplayStream() {
     // Steer the picker toward window surfaces (displayMediaConstraints);
@@ -2430,9 +2739,10 @@ if (typeof document !== "undefined") {
   function applyOcrText(text) {
     const names = extractNamesFromOcr(text);
     if (!names.length) {
-      setScreenScanStatus("📷 No candidate names found in that image — make " +
-                "sure the lobby roster is visible, or type names " +
-                "in the manual box.");
+      setScreenScanStatus("📷 No candidate names found — make sure " +
+                "the lobby roster is visible inside the OCR box " +
+                "(🎯 Set OCR box to adjust), or type names in the " +
+                "manual box.");
       return;
     }
     const teams = extractTeamsFromOcr(text);
@@ -2489,6 +2799,8 @@ if (typeof document !== "undefined") {
       if (bitmap.close) bitmap.close();
       console.debug("[screen-scan] image frame",
                     `${canvas.width}x${canvas.height}`);
+      // Paste/drop: whole image (may already be cropped); the OCR
+      // box applies to screen watch/scan only. See OCR box note.
       applyOcrText(await ocrCanvas(canvas));
     } catch (e) {
       console.warn("[screen-scan] image OCR failed", e);
@@ -2601,7 +2913,8 @@ if (typeof document !== "undefined") {
       console.debug("[screen-scan] frame grabbed",
                     `${canvas.width}x${canvas.height}`);
       setScreenScanStatus("📷 Loading OCR engine (first use only)…");
-      applyOcrText(await ocrCanvas(canvas));
+      // One-shot scan OCRs inside the OCR box only.
+      applyOcrText(await ocrCanvas(cropCanvasToRegion(canvas)));
     } catch (e) {
       console.warn("[screen-scan] frame/OCR failed", e);
       setScreenScanStatus(
@@ -2643,21 +2956,36 @@ if (typeof document !== "undefined") {
     }
   }
   function grabSignature(video) {
+    // Change detection over the OCR box only: menu animations or a
+    // chat blinking outside the roster must not trigger OCR.
+    const rect = ocrRegionPixels(config.ocr_region,
+                                 video.videoWidth, video.videoHeight);
     const canvas = document.createElement("canvas");
     canvas.width = WATCH_SIGNATURE_W;
     canvas.height = WATCH_SIGNATURE_H;
     const ctx = canvas.getContext("2d", { willReadFrequently: true });
-    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    if (rect) {
+      ctx.drawImage(video, rect.sx, rect.sy, rect.sw, rect.sh,
+                    0, 0, canvas.width, canvas.height);
+    } else {
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    }
     const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
     return frameSignature(data, canvas.width, canvas.height);
   }
   function grabFrameCanvas(video) {
-    const scale = Math.min(1, 1920 / (video.videoWidth || 1920));
+    // OCR input: the OCR-box crop of the frame (full frame only if
+    // the user explicitly turned the box off), capped at 1920 wide.
+    const rect = ocrRegionPixels(config.ocr_region,
+                                 video.videoWidth, video.videoHeight) ||
+      { sx: 0, sy: 0, sw: video.videoWidth, sh: video.videoHeight };
+    const scale = Math.min(1, 1920 / Math.max(1, rect.sw));
     const canvas = document.createElement("canvas");
-    canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
-    canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+    canvas.width = Math.max(1, Math.round(rect.sw * scale));
+    canvas.height = Math.max(1, Math.round(rect.sh * scale));
     canvas.getContext("2d").drawImage(
-      video, 0, 0, canvas.width, canvas.height);
+      video, rect.sx, rect.sy, rect.sw, rect.sh,
+      0, 0, canvas.width, canvas.height);
     return canvas;
   }
   function applyWatchOcrText(w, text) {
@@ -2806,6 +3134,7 @@ if (typeof document !== "undefined") {
       w.video.cancelVideoFrameCallback(w.rvfcId);
     }
     if (w.timerId) clearInterval(w.timerId);
+    if (regionPreviewLive) closeOcrRegionPanel();
     w.stream.getTracks().forEach((track) => track.stop());
     w.video.srcObject = null;
     if (reason === "manual") {
@@ -2934,7 +3263,9 @@ if (typeof document !== "undefined") {
     setScreenScanStatus(
       "👁 Watching your StarCraft II window — roster updates as " +
       "players join/leave. Alt-tab to the game freely; frames are " +
-      "read locally and never uploaded. Stop here or via Chrome's " +
+      "read locally and never uploaded. " +
+      ocrRegionLabel(config.ocr_region) +
+      " (🎯 Set OCR box to adjust). Stop here or via Chrome's " +
       "sharing bar.");
     console.debug("[screen-watch] started",
                   `${video.videoWidth}x${video.videoHeight}`,
@@ -3325,6 +3656,7 @@ if (typeof document !== "undefined") {
   applyScanningUi();
   applySoundUi();
   applyWatchUi();
+  applyOcrRegionUi();
   if (config.watch_preferred && els.screenScanStatus) {
     // Mirrored element only: don't clobber the main status line.
     els.screenScanStatus.textContent =
@@ -3360,6 +3692,8 @@ if (typeof module !== "undefined" && module.exports) {
     screenCaptureErrorText, SCREEN_PICKER_TIMEOUT_MS,
     displayMediaConstraints, frameSignature, frameChangeRatio,
     frameChanged, orientOcrTeams, watchRosterDecision,
+    DEFAULT_OCR_REGION, normalizeOcrRegion, ocrRegionPixels,
+    ocrRegionFromDrag, ocrRegionEquals, ocrRegionLabel,
     feedShouldYieldToWatch, GameStartDetector,
     GAME_START_FEED_GONE_MS, GAME_START_WATCH_GONE_MS,
     WATCH_FRAME_INTERVAL_MS, WATCH_FORCE_OCR_MS, WATCH_CHANGE_RATIO,

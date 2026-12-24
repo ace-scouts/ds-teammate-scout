@@ -87,4 +87,58 @@ const est = app.lobbyMetrics(
 assert.notStrictEqual(est.score, null);
 assert.ok(app.formatLobbyMetrics(est).includes("(rough — 2 of 6 unrated)"));
 
+// --- OCR bounding box: default, crop math, clamping, fallback
+// Default is the conservative photo-derived estimate (right edge
+// 70%, bottom 70%): covers headers/names/race dropdowns, excludes
+// Settings/tabs/buttons. Pending full-screen calibration.
+assert.deepStrictEqual(app.DEFAULT_OCR_REGION,
+  { x: 0.02, y: 0.14, w: 0.68, h: 0.56 });
+assert.ok(app.DEFAULT_OCR_REGION.x + app.DEFAULT_OCR_REGION.w < 0.701);
+assert.ok(app.ocrRegionLabel(app.DEFAULT_OCR_REGION)
+  .includes("default lobby box"));
+assert.ok(app.ocrRegionLabel(null).includes("full frame"));
+// fractions -> pixels at 1920x1080 (resolution-independent)
+assert.deepStrictEqual(
+  app.ocrRegionPixels(app.DEFAULT_OCR_REGION, 1920, 1080),
+  { sx: 38, sy: 151, sw: 1306, sh: 605 });
+// same fractions at another resolution scale proportionally
+assert.deepStrictEqual(
+  app.ocrRegionPixels(app.DEFAULT_OCR_REGION, 1280, 720),
+  { sx: 25, sy: 100, sw: 871, sh: 404 });
+// full frame / invalid region -> whole frame; bad dims -> null
+assert.deepStrictEqual(app.ocrRegionPixels(null, 800, 600),
+  { sx: 0, sy: 0, sw: 800, sh: 600 });
+assert.deepStrictEqual(app.ocrRegionPixels({ x: "no" }, 800, 600),
+  { sx: 0, sy: 0, sw: 800, sh: 600 });
+assert.strictEqual(app.ocrRegionPixels(app.DEFAULT_OCR_REGION, 0, 600),
+  null);
+// clamping: out-of-frame box is pulled inside, min size enforced
+assert.deepStrictEqual(
+  app.normalizeOcrRegion({ x: -0.5, y: 0.9, w: 3, h: 0.001 }),
+  { x: 0, y: 0.9, w: 1, h: 0.03 });
+assert.strictEqual(
+  app.normalizeOcrRegion({ x: 0, y: 0, w: 1, h: 1 }), null);
+assert.strictEqual(app.normalizeOcrRegion(null), null);
+assert.strictEqual(app.normalizeOcrRegion({ x: NaN, y: 0, w: 1, h: 1 }),
+  null);
+// drag corners in any order; tiny drag keeps prior (null here)
+assert.deepStrictEqual(
+  app.ocrRegionFromDrag({ x: 0.7, y: 0.7 }, { x: 0.1, y: 0.2 }),
+  { x: 0.1, y: 0.2, w: 0.6, h: 0.5 });
+assert.deepStrictEqual(
+  app.ocrRegionFromDrag({ x: 0.5, y: 0.5 }, { x: 0.5, y: 0.5 }),
+  { x: 0.5, y: 0.5, w: 0.03, h: 0.03 });
+assert.ok(app.ocrRegionEquals(app.DEFAULT_OCR_REGION,
+                              { ...app.DEFAULT_OCR_REGION }));
+assert.ok(!app.ocrRegionEquals(app.DEFAULT_OCR_REGION, null));
+// signature/OCR input uses the crop: pixels outside the box are
+// never in the rect the caller draws from (Settings at x>0.70 and
+// tabs at y<0.14 are outside the default box at any resolution)
+for (const [w, h] of [[1920, 1080], [2560, 1440], [1366, 768]]) {
+  const r = app.ocrRegionPixels(app.DEFAULT_OCR_REGION, w, h);
+  assert.ok(r.sx + r.sw <= Math.ceil(0.70 * w), `${w}x${h} right`);
+  assert.ok(r.sy >= Math.floor(0.14 * h), `${w}x${h} top`);
+  assert.ok(r.sy + r.sh <= Math.ceil(0.70 * h), `${w}x${h} bottom`);
+}
+
 console.log("web offline tests: ALL PASS");

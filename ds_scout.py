@@ -625,6 +625,16 @@ class Scout:
             self.config, "auto_clear", True)
         self.config["auto_off_on_game_start"] = config_bool(
             self.config, "auto_off_on_game_start", True)
+        # OCR bounding box: default lobby box ON out of the box
+        # (derived from real lobby photos — no setup needed). Stored
+        # None = user explicitly chose full frame; stored dict =
+        # dragged custom box; invalid falls back to the default.
+        if "ocr_region" not in self.config:
+            self.config["ocr_region"] = dict(DEFAULT_OCR_REGION)
+        elif self.config["ocr_region"] is not None:
+            self.config["ocr_region"] = (
+                normalize_ocr_region(self.config["ocr_region"])
+                or dict(DEFAULT_OCR_REGION))
         self._lock = threading.Lock()
 
     def save(self):
@@ -2175,6 +2185,101 @@ def extract_teams_from_ocr(text):
     return None
 
 
+# OCR bounding box: only the lobby roster panel is OCR'd, never the
+# whole frame — menu tabs (top), the Settings panel (right), Premium
+# Content, and the bottom buttons are name-shaped chrome that OCR
+# reads as players (live-tested Dec 22, 2026). Default fractions are
+# estimated from Josh's Dec 22 lobby photos. CAUTION: those phone
+# photos were not centered and crop the right side, so panel edges
+# measured in the photo overestimate width in a true full frame —
+# Settings likely starts well left of its photo position. The
+# default is deliberately conservative/narrow: covers Team headers,
+# names, and race dropdowns; safely left of Settings, below the top
+# tabs, above the bottom buttons. Photo-derived estimate pending
+# calibration against a true full-screen capture; tweak this ONE
+# constant to recalibrate. Fractions, not pixels. None = full
+# frame, only if explicitly chosen. Mirrors docs/app.js — keep sync.
+DEFAULT_OCR_REGION = {"x": 0.02, "y": 0.14, "w": 0.68, "h": 0.56}
+OCR_REGION_MIN = 0.03  # smallest usable box edge (fraction)
+
+
+def normalize_ocr_region(region):
+    """-> {x,y,w,h} fractions clamped inside the frame, or None for
+    full-frame / invalid input. A near-whole-frame box is full frame."""
+    if not isinstance(region, dict):
+        return None
+    try:
+        x, y, w, h = (float(region[k]) for k in ("x", "y", "w", "h"))
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in (x, y, w, h)):
+        return None
+    x = min(max(x, 0.0), 1 - OCR_REGION_MIN)
+    y = min(max(y, 0.0), 1 - OCR_REGION_MIN)
+    w = min(max(w, OCR_REGION_MIN), 1 - x)
+    h = min(max(h, OCR_REGION_MIN), 1 - y)
+    if x <= 0.001 and y <= 0.001 and w >= 0.998 and h >= 0.998:
+        return None
+    return {k: round(v, 4) for k, v in
+            (("x", x), ("y", y), ("w", w), ("h", h))}
+
+
+def ocr_region_pixels(region, width, height):
+    """Fractions -> (sx, sy, right, bottom) pixel box; None/invalid
+    region = full frame. None only on bad frame dims."""
+    try:
+        width, height = int(width), int(height)
+    except (TypeError, ValueError):
+        return None
+    if width < 1 or height < 1:
+        return None
+    r = normalize_ocr_region(region)
+    if r is None:
+        return (0, 0, width, height)
+    sx = min(width - 1, math.floor(r["x"] * width))
+    sy = min(height - 1, math.floor(r["y"] * height))
+    right = min(width, max(sx + 1, math.ceil((r["x"] + r["w"]) * width - 1e-9)))
+    bottom = min(height,
+                 max(sy + 1, math.ceil((r["y"] + r["h"]) * height - 1e-9)))
+    return (sx, sy, right, bottom)
+
+
+def ocr_region_from_drag(a, b):
+    """Two drag corners in frame fractions (any order) -> region/None."""
+    try:
+        x1, y1 = (min(1.0, max(0.0, float(a[k]))) for k in ("x", "y"))
+        x2, y2 = (min(1.0, max(0.0, float(b[k]))) for k in ("x", "y"))
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in (x1, y1, x2, y2)):
+        return None
+    return normalize_ocr_region({
+        "x": min(x1, x2), "y": min(y1, y2),
+        "w": abs(x2 - x1), "h": abs(y2 - y1)})
+
+
+def ocr_region_label(region):
+    r = normalize_ocr_region(region)
+    if r is None:
+        return ("OCR box: full frame (menu/settings text can read as "
+                "players — the default lobby box is safer)")
+    kind = ("default lobby box" if r == normalize_ocr_region(
+        DEFAULT_OCR_REGION) else "custom box")
+    pct = lambda n: f"{round(n * 100)}%"
+    return (f"OCR box: {kind} — left {pct(r['x'])}–{pct(r['x'] + r['w'])}, "
+            f"top {pct(r['y'])}–{pct(r['y'] + r['h'])} of the frame")
+
+
+def crop_image_to_region(img, region):
+    """Crop a Pillow image to the OCR box (full frame if region is
+    None/invalid). This cropped image is the ONLY OCR/signature
+    input for watch and one-shot scan."""
+    box = ocr_region_pixels(region, img.width, img.height)
+    if box is None or box == (0, 0, img.width, img.height):
+        return img
+    return img.crop(box)
+
+
 def ocr_image(img):
     """OCR one Pillow image. Sparse-text mode: lobby UI text is
     scattered, not a document (matches the web version's PSM 11)."""
@@ -2185,14 +2290,22 @@ def ocr_image(img):
 def grab_screen_image():
     """Full-screen grab as a Pillow image (optional dep). Desktop
     watch captures the whole screen — unlike the browser picker
-    there is no window choice; keep the SC2 lobby visible."""
+    there is no window choice; keep the SC2 lobby visible. Callers
+    crop to the OCR box before signature/OCR."""
     from PIL import ImageGrab  # optional dep
     return ImageGrab.grab()
 
 
-def ocr_screen():
-    """Screenshot + OCR. Requires Pillow, pytesseract, Tesseract binary."""
-    return ocr_image(grab_screen_image())
+_OCR_REGION_UNSET = object()
+
+
+def ocr_screen(region=_OCR_REGION_UNSET):
+    """Screenshot + OCR inside the OCR box. No argument = default
+    lobby box; region=None = explicit full frame; a dict = that box.
+    Requires Pillow, pytesseract, Tesseract binary."""
+    if region is _OCR_REGION_UNSET:
+        region = DEFAULT_OCR_REGION
+    return ocr_image(crop_image_to_region(grab_screen_image(), region))
 
 
 # ------------------------------------------------------ screen watch
@@ -2414,6 +2527,19 @@ def main():
     screen_scan_button = tk.Button(screen_row, text="📷 Scan my screen",
                                    padx=10, pady=2)
     screen_scan_button.pack(side="left", padx=4)
+    # OCR bounding box: default lobby box is already on; these are
+    # the override (drag a custom box / reset to default). Commands
+    # wired below with the watch machinery.
+    ocr_region_set_button = tk.Button(
+        screen_row, text="🎯 Set OCR box", padx=10, pady=2)
+    ocr_region_set_button.pack(side="left", padx=4)
+    ocr_region_reset_button = tk.Button(
+        screen_row, text="↺ Reset OCR box", padx=10, pady=2)
+    ocr_region_reset_button.pack(side="left", padx=4)
+    ocr_region_var = tk.StringVar(
+        value="🎯 " + ocr_region_label(scout.config["ocr_region"]))
+    tk.Label(root, textvariable=ocr_region_var, anchor="w",
+             fg="#555", font=("Segoe UI", 9)).pack(fill="x", padx=8)
     screen_status = tk.StringVar(value="")
     tk.Label(root, textvariable=screen_status, anchor="w", fg="#1f6feb",
              font=("Segoe UI", 9, "bold")).pack(fill="x", padx=8)
@@ -2745,7 +2871,8 @@ def main():
 
     def ocr_lookup():
         try:
-            text = ocr_screen()
+            # One-shot scan OCRs inside the OCR box only.
+            text = ocr_screen(scout.config["ocr_region"])
         except Exception as e:
             messagebox.showinfo("OCR", "OCR unavailable. Install Pillow + pytesseract "
                                 f"and the Tesseract binary (see README).\n\n{e}")
@@ -3188,7 +3315,12 @@ def main():
         errors = 0
         while not stop.is_set():
             try:
-                img = grab_screen_image()
+                # Signature + OCR over the OCR box only: chrome
+                # outside the roster can't trigger or pollute a read.
+                # Region read per iteration so a box change applies
+                # to a running watch (signature mismatch re-OCRs).
+                img = crop_image_to_region(
+                    grab_screen_image(), scout.config["ocr_region"])
                 signature = image_signature(img)
                 now = time.time()
                 forced = now - last_ocr_at >= WATCH_FORCE_OCR_SECONDS
@@ -3215,6 +3347,155 @@ def main():
                     return
             stop.wait(WATCH_FRAME_INTERVAL_SECONDS)
 
+    def set_ocr_region(region, message):
+        scout.config["ocr_region"] = normalize_ocr_region(region)
+        scout.save()
+        ocr_region_var.set(
+            "🎯 " + ocr_region_label(scout.config["ocr_region"]))
+        screen_status.set(message)
+
+    def open_ocr_region_selector():
+        """Drag a custom OCR box over a screenshot preview. The
+        default lobby box is already on — this is only an override
+        for a different window layout. The scout window hides itself
+        for the grab so it isn't in the preview."""
+        try:
+            import io
+            from PIL import Image  # noqa: F401  (optional dep check)
+            grab_screen_image  # noqa: B018
+            import PIL.ImageGrab  # noqa: F401
+        except Exception as e:
+            messagebox.showinfo(
+                "OCR box",
+                "Setting the OCR box needs Pillow (see README). The "
+                f"default lobby box still applies.\n\n{e}")
+            return
+        screen_status.set(
+            "🎯 Capturing your screen for the OCR-box preview — "
+            "keep the StarCraft II lobby visible…")
+        root.withdraw()
+        root.update_idletasks()
+
+        def capture_and_show():
+            try:
+                img = grab_screen_image()
+            except Exception as e:
+                root.deiconify()
+                screen_status.set(
+                    f"🎯 Screen capture failed ({e}). Keeping " +
+                    ocr_region_label(
+                        scout.config["ocr_region"]).lower() + ".")
+                return
+            root.deiconify()
+            show_region_preview(img)
+
+        # Brief delay so the withdrawn window is really gone.
+        root.after(350, capture_and_show)
+
+    def show_region_preview(img):
+        import io
+        win = tk.Toplevel(root)
+        win.title("Set OCR box — drag around the lobby roster")
+        win.attributes("-topmost", True)
+        tk.Label(
+            win, wraplength=760, justify="left",
+            text="Drag a box around the lobby roster (Team 1 header "
+                 "through Team 2's last slot). Only inside the box "
+                 "is OCR'd. The default box already fits a normal "
+                 "full-screen lobby — you only need this if your "
+                 "layout differs. Saved as frame fractions in "
+                 "config.json.").pack(fill="x", padx=8, pady=6)
+        scale = min(1.0, 1100 / img.width, 640 / img.height)
+        pw = max(1, int(img.width * scale))
+        ph = max(1, int(img.height * scale))
+        preview = img.convert("RGB").resize((pw, ph))
+        buf = io.BytesIO()
+        preview.save(buf, format="PPM")
+        photo = tk.PhotoImage(data=buf.getvalue())
+        canvas = tk.Canvas(win, width=pw, height=ph,
+                           highlightthickness=1, cursor="crosshair")
+        canvas.pack(padx=8, pady=4)
+        canvas.create_image(0, 0, anchor="nw", image=photo)
+        canvas.photo = photo  # keep a reference alive
+        state = {"start": None, "rect": None}
+
+        def draw_box(region):
+            if state["rect"] is not None:
+                canvas.delete(state["rect"])
+            r = normalize_ocr_region(region) or {
+                "x": 0, "y": 0, "w": 1, "h": 1}
+            state["rect"] = canvas.create_rectangle(
+                r["x"] * pw, r["y"] * ph,
+                (r["x"] + r["w"]) * pw, (r["y"] + r["h"]) * ph,
+                outline="#4da3ff", width=2)
+
+        draw_box(scout.config["ocr_region"])
+
+        def fraction(event):
+            return {"x": event.x / max(1, pw),
+                    "y": event.y / max(1, ph)}
+
+        def on_press(event):
+            state["start"] = fraction(event)
+            draw_box(ocr_region_from_drag(state["start"],
+                                          state["start"]))
+
+        def on_drag(event):
+            if state["start"] is not None:
+                draw_box(ocr_region_from_drag(state["start"],
+                                              fraction(event)))
+
+        def on_release(event):
+            if state["start"] is None:
+                return
+            end = fraction(event)
+            region = ocr_region_from_drag(state["start"], end)
+            too_small = (abs(end["x"] - state["start"]["x"])
+                         < OCR_REGION_MIN
+                         or abs(end["y"] - state["start"]["y"])
+                         < OCR_REGION_MIN)
+            state["start"] = None
+            if region and not too_small:
+                set_ocr_region(
+                    region,
+                    "🎯 Custom OCR box saved — " +
+                    ocr_region_label(region) + ".")
+                draw_box(region)
+            else:
+                draw_box(scout.config["ocr_region"])
+                screen_status.set(
+                    "🎯 That drag was too small to be a box — "
+                    "keeping " + ocr_region_label(
+                        scout.config["ocr_region"]).lower() + ".")
+
+        canvas.bind("<ButtonPress-1>", on_press)
+        canvas.bind("<B1-Motion>", on_drag)
+        canvas.bind("<ButtonRelease-1>", on_release)
+        btns = tk.Frame(win)
+        btns.pack(fill="x", padx=8, pady=6)
+        tk.Button(
+            btns, text="Use default lobby box",
+            command=lambda: (set_ocr_region(
+                dict(DEFAULT_OCR_REGION),
+                "🎯 Using the default lobby box."),
+                draw_box(DEFAULT_OCR_REGION))).pack(side="left")
+        tk.Button(
+            btns, text="Use full frame",
+            command=lambda: (set_ocr_region(
+                None,
+                "🎯 OCR box off — full frame. Menu/settings text "
+                "can read as players; the default lobby box is "
+                "safer."),
+                draw_box(None))).pack(side="left", padx=6)
+        tk.Button(btns, text="Done", font=("Segoe UI", 10, "bold"),
+                  command=win.destroy).pack(side="right")
+
+    ocr_region_set_button.configure(command=open_ocr_region_selector)
+    ocr_region_reset_button.configure(
+        command=lambda: set_ocr_region(
+            dict(DEFAULT_OCR_REGION),
+            "🎯 OCR box reset to the default lobby box."))
+
     def toggle_screen_watch():
         if screen_watch["on"]:
             stop_screen_watch("manual")
@@ -3240,7 +3521,9 @@ def main():
         screen_status.set(
             "👁 Watching your screen — keep the StarCraft II lobby "
             "visible; roster updates as players join/leave. OCR "
-            "runs locally; frames are never uploaded.")
+            "runs locally; frames are never uploaded. " +
+            ocr_region_label(scout.config["ocr_region"]) +
+            " (🎯 Set OCR box to adjust).")
         threading.Thread(target=screen_watch_loop, daemon=True).start()
 
     screen_watch_button.configure(command=toggle_screen_watch)

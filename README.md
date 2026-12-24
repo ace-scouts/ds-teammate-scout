@@ -259,7 +259,22 @@ the feed keeps working. Your
 preference to watch is remembered, so re-arming next session is one
 click plus the picker. **📷 Scan my screen** reads a single frame
 instead; pasting or dropping a lobby screenshot onto the page does
-the same. OCR (Tesseract.js, loaded from CDN on first use only) runs
+the same.
+
+**OCR bounding box (on by default, no setup):** watch/scan OCR and
+change detection only look inside a box over the lobby roster panel
+— menu tabs, the Settings panel, Premium Content, and the bottom
+buttons are outside it, so they can't be read as players. The
+default box (left 2%–70%, top 14%–70% of the frame) is a
+conservative estimate from lobby photos, pending calibration
+against a true full-screen capture; it covers the Team headers,
+names, and race dropdowns. If your window layout differs, click
+**🎯 Set OCR box** and drag a box around the roster on the preview
+(live while watching, one captured frame otherwise), or **↺ Reset
+OCR box** to return to the default. The box is saved as frame
+fractions, so resolution changes keep working. Full frame is
+available in the box panel but not recommended. Paste/drop
+screenshots are read whole, since they may already be cropped. OCR (Tesseract.js, loaded from CDN on first use only) runs
 locally in your browser; frames are never uploaded, and sharing
 stops when you toggle watch off, use Chrome's stop-sharing bar, or
 close the tab. Watch uses some CPU while it's on. OCR misreads
@@ -339,6 +354,12 @@ for up to 10 minutes.
   the names up immediately when the team split is read; **👁 Watch my
   screen** keeps the share alive and re-reads on change (see Web
   version above).
+  Desktop watch/scan use the same OCR bounding box as the web
+  version (default left 2%–70%, top 14%–70%, on by default):
+  **🎯 Set OCR box** opens a screenshot preview to drag a custom box
+  (saved as frame fractions in `config.json` as `ocr_region`;
+  `null` = explicit full frame), **↺ Reset OCR box** restores the
+  default. Only inside the box is OCR'd or change-checked.
   Setup: `pip install Pillow pytesseract` and install the Tesseract binary
   from https://github.com/UB-Mannheim/tesseract/wiki (default install path
   is auto-detected by pytesseract only if it's on PATH — if not, add

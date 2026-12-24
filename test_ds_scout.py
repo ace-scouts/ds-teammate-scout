@@ -1175,6 +1175,73 @@ assert ds.verdict(only_self, unrated_opp).startswith(
     "Only your rating found so far"), ds.verdict(only_self, unrated_opp)
 assert "No ratings" not in ds.verdict(only_self, unrated_opp)
 
+# --- OCR bounding box: default, crop math, clamping, fallback ---
+# Conservative photo-derived estimate (right/bottom edges 70%),
+# pending full-screen calibration. Mirrors docs/app.js.
+assert ds.DEFAULT_OCR_REGION == {"x": 0.02, "y": 0.14, "w": 0.68, "h": 0.56}
+assert "default lobby box" in ds.ocr_region_label(ds.DEFAULT_OCR_REGION)
+assert "full frame" in ds.ocr_region_label(None)
+assert ds.ocr_region_pixels(ds.DEFAULT_OCR_REGION, 1920, 1080) == \
+    (38, 151, 1344, 756)
+assert ds.ocr_region_pixels(ds.DEFAULT_OCR_REGION, 1280, 720) == \
+    (25, 100, 896, 504)
+assert ds.ocr_region_pixels(None, 800, 600) == (0, 0, 800, 600)
+assert ds.ocr_region_pixels({"x": "no"}, 800, 600) == (0, 0, 800, 600)
+assert ds.ocr_region_pixels(ds.DEFAULT_OCR_REGION, 0, 600) is None
+assert ds.normalize_ocr_region(
+    {"x": -0.5, "y": 0.9, "w": 3, "h": 0.001}) == \
+    {"x": 0, "y": 0.9, "w": 1, "h": 0.03}
+assert ds.normalize_ocr_region({"x": 0, "y": 0, "w": 1, "h": 1}) is None
+assert ds.normalize_ocr_region(None) is None
+assert ds.normalize_ocr_region(
+    {"x": float("nan"), "y": 0, "w": 1, "h": 1}) is None
+assert ds.ocr_region_from_drag({"x": 0.7, "y": 0.7},
+                               {"x": 0.1, "y": 0.2}) == \
+    {"x": 0.1, "y": 0.2, "w": 0.6, "h": 0.5}
+# crop is the OCR/signature input: fake image records the box, and
+# a real Pillow image crops to the expected size (Settings x>0.70,
+# tabs y<0.14 outside at any resolution)
+class _FakeImg:
+    width, height = 1920, 1080
+    def crop(self, box):
+        return box
+assert ds.crop_image_to_region(_FakeImg(), ds.DEFAULT_OCR_REGION) == \
+    (38, 151, 1344, 756)
+assert ds.crop_image_to_region(_FakeImg(), None).width == 1920
+try:
+    from PIL import Image as _Image
+    _cropped = ds.crop_image_to_region(
+        _Image.new("RGB", (1920, 1080)), ds.DEFAULT_OCR_REGION)
+    assert _cropped.size == (1306, 605), _cropped.size
+    # signature of the crop differs from full-frame signature input
+    assert ds.image_signature(_cropped) is not None
+except ImportError:
+    pass  # Pillow optional; fake-image assertions above cover math
+# config: default ON when unset, explicit full frame preserved,
+# custom box preserved, invalid falls back to default
+import tempfile as _tempfile
+with _tempfile.TemporaryDirectory() as _d:
+    _cfg = os.path.join(_d, "config.json")
+    _s = ds.Scout(cache_path=os.path.join(_d, "cache.json"),
+                  config_path=_cfg)
+    assert _s.config["ocr_region"] == ds.DEFAULT_OCR_REGION
+    _s.config["ocr_region"] = None
+    _s.save()
+    _s2 = ds.Scout(cache_path=os.path.join(_d, "cache.json"),
+                   config_path=_cfg)
+    assert _s2.config["ocr_region"] is None
+    _s2.config["ocr_region"] = {"x": 0.1, "y": 0.2, "w": 0.5, "h": 0.4}
+    _s2.save()
+    _s3 = ds.Scout(cache_path=os.path.join(_d, "cache.json"),
+                   config_path=_cfg)
+    assert _s3.config["ocr_region"] == \
+        {"x": 0.1, "y": 0.2, "w": 0.5, "h": 0.4}
+    _s3.config["ocr_region"] = {"bogus": True}
+    _s3.save()
+    _s4 = ds.Scout(cache_path=os.path.join(_d, "cache.json"),
+                   config_path=_cfg)
+    assert _s4.config["ocr_region"] == ds.DEFAULT_OCR_REGION
+
 print("offline tests: ALL PASS")
 print("sample verdict:", v)
 print("OCR names:", names)

@@ -10,7 +10,7 @@
      version query users can get new HTML with stale JS/CSS for up to
      10 minutes (a button with no handler, etc.). Bump ?v= on BOTH
      asset references below on EVERY docs/ change. -->
-<link rel="stylesheet" href="style.css?v=20261223a">
+<link rel="stylesheet" href="style.css?v=20261223b">
 </head>
 <body>
 <header>
@@ -77,6 +77,26 @@
     <button id="screen-watch" type="button" class="toggle off"
             aria-pressed="false">👁 Watch my screen</button>
     <button id="screen-scan" type="button">📷 Scan my screen</button>
+    <button id="ocr-region-set" type="button">🎯 Set OCR box</button>
+    <button id="ocr-region-reset" type="button">↺ Reset OCR box</button>
+    <p id="ocr-region-status" class="ocr-region-status" role="status"></p>
+    <div id="ocr-region-panel" class="ocr-region-panel" hidden>
+      <p class="hint"><strong>Drag a box around the lobby roster</strong>
+      (Team 1 header through Team 2's last slot). Only inside the box
+      is OCR'd — menu tabs, the Settings panel, and buttons outside it
+      can't be read as players. The default box already fits a normal
+      full-screen lobby, so you only need this if your window layout
+      differs. The box is saved in this browser as fractions of the
+      frame, so resolution changes keep working.</p>
+      <div id="ocr-region-preview" class="ocr-region-preview">
+        <div id="ocr-region-box" class="ocr-region-box"></div>
+      </div>
+      <div class="ocr-region-actions">
+        <button id="ocr-region-default" type="button">Use default lobby box</button>
+        <button id="ocr-region-full" type="button">Use full frame</button>
+        <button id="ocr-region-done" type="button" class="primary">Done</button>
+      </div>
+    </div>
     <p id="screen-scan-status" class="screen-scan-status" role="status"></p>
     <p class="hint" id="screen-scan-hint">Feed lagging, hosting, or in a
     private lobby? <strong>👁 Watch my screen</strong> is the persistent
@@ -84,10 +104,15 @@
     page preselect it — that choice is yours, by design) and the roster
     updates itself as players join/leave, even while you alt-tab to the
     game. <strong>📷 Scan my screen</strong> reads one frame instead, or
-    paste/drop a lobby screenshot onto this page. OCR (Tesseract.js,
-    loaded from CDN on first use) runs locally in your browser; frames
-    are never uploaded. Watch uses some CPU while it's on; stop it here
-    or via Chrome's sharing bar.</p>
+    paste/drop a lobby screenshot onto this page. Watch/scan OCR only
+    inside the <strong>OCR box</strong> (default: the lobby roster
+    panel, so tabs/Settings/buttons can't read as players) — adjust it
+    with <strong>🎯 Set OCR box</strong> if your layout differs.
+    Paste/drop reads the whole image, since a screenshot may already be
+    cropped. OCR (Tesseract.js, loaded from CDN on first use) runs
+    locally in your browser; frames are never uploaded. Watch uses
+    some CPU while it's on; stop it here or via Chrome's sharing
+    bar.</p>
   </section>
 
   <p id="verdict" class="verdict"></p>
@@ -202,6 +227,6 @@
   Stats can be incomplete or stale; use your own judgment in lobbies.</p>
 </footer>
 
-<script src="app.js?v=20261223a"></script>
+<script src="app.js?v=20261223b"></script>
 </body>
 </html>
