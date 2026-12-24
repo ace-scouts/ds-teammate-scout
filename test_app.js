@@ -661,6 +661,17 @@ assert.deepStrictEqual(app.extractNamesFromOcr(
   assert.strictEqual(app.ocrUpscaleFactor(55), 2);   // 1080p slot
   assert.strictEqual(app.ocrUpscaleFactor(110), 1);  // 4K slot
   assert.strictEqual(app.WATCH_SHRINK_CONFIRM_READS, 2);
+  // Dec 24 live failure: confidence rescue + offset-tolerant crop
+  const weak = { blocks: [{ paragraphs: [{ lines: [
+    { words: [{ text: "UnhappyPanda", confidence: 44 }] }] }] }] };
+  assert.strictEqual(app.ocrTextFromData(weak), "UnhappyPanda");
+  const weaker = { blocks: [{ paragraphs: [{ lines: [
+    { words: [{ text: "junk", confidence: 20 }] }] }] }] };
+  assert.strictEqual(app.ocrTextFromData(weaker), "");
+  assert.ok(slots[0].h > app.DEFAULT_OCR_REGIONS[0].h * 0.275 * 0.7);
+  assert.ok(slots[2].y + slots[2].h <=
+            app.DEFAULT_OCR_REGIONS[0].y +
+            app.DEFAULT_OCR_REGIONS[0].h + 1e-9);
 }
 
 

@@ -2764,6 +2764,7 @@ def signatures_changed(a, b):
 
 
 OCR_WORD_MIN_CONFIDENCE = 60
+OCR_WORD_RESCUE_CONFIDENCE = 35
 OCR_SLOT_CONFIG = ("--psm 7 -c load_system_dawg=0 "
                    "-c load_freq_dawg=0")
 OCR_FULL_CONFIG = ("--psm 11 -c load_system_dawg=0 "
@@ -2777,9 +2778,9 @@ def slot_crop_regions(box_region):
     if not r:
         return None
     return [{"x": r["x"] + r["w"] * 0.09,
-             "y": r["y"] + r["h"] * (0.17 + slot * 0.275),
+             "y": r["y"] + r["h"] * (0.145 + slot * 0.275),
              "w": r["w"] * 0.63,
-             "h": r["h"] * 0.275 * 0.62} for slot in range(3)]
+             "h": r["h"] * 0.275 * 0.78} for slot in range(3)]
 
 
 def ocr_upscale_factor(height):
@@ -2791,19 +2792,24 @@ def ocr_upscale_factor(height):
 
 
 def ocr_text_from_data(data):
-    """pytesseract image_to_data dict -> confident words by line."""
-    lines = {}
-    for i, text in enumerate(data.get("text") or []):
-        try:
-            conf = float(data["conf"][i])
-        except (KeyError, IndexError, TypeError, ValueError):
-            continue
-        if text and conf >= OCR_WORD_MIN_CONFIDENCE:
-            key = (data.get("block_num", [0] * 999)[i],
-                   data.get("par_num", [0] * 999)[i],
-                   data.get("line_num", [0] * 999)[i])
-            lines.setdefault(key, []).append(text)
-    return "\n".join(" ".join(v) for v in lines.values())
+    """pytesseract image_to_data dict -> confident words by line.
+    Confidence rescue mirrors web: if the 60 gate empties the
+    crop, best words >=35 still yield text."""
+    def build(min_conf):
+        lines = {}
+        for i, text in enumerate(data.get("text") or []):
+            try:
+                conf = float(data["conf"][i])
+            except (KeyError, IndexError, TypeError, ValueError):
+                continue
+            if text and conf >= min_conf:
+                key = (data.get("block_num", [0] * 999)[i],
+                       data.get("par_num", [0] * 999)[i],
+                       data.get("line_num", [0] * 999)[i])
+                lines.setdefault(key, []).append(text)
+        return "\n".join(" ".join(v) for v in lines.values())
+    return build(OCR_WORD_MIN_CONFIDENCE) or build(
+        OCR_WORD_RESCUE_CONFIDENCE)
 
 
 def crop_image_to_region(img, region):
@@ -2839,10 +2845,20 @@ def ocr_image(img, config=OCR_FULL_CONFIG):
 
 
 def ocr_box_slots(img, box_region):
-    """Per-slot name-line OCR (PSM 7, DAWGs off): one slot/line."""
-    return "\n".join(
+    """Per-slot name-line OCR (PSM 7, DAWGs off): one slot/line.
+    Fallback mirrors web Dec 24: poor per-slot yield -> whole-box
+    PSM 11, richer read wins."""
+    slot_text = "\n".join(
         ocr_image(crop_image_to_region(img, slot), OCR_SLOT_CONFIG)
         for slot in slot_crop_regions(box_region) or [])
+    slot_names = len(names_from_box_text(slot_text))
+    occ = box_occupancy_from_texts([slot_text, ""])[0]
+    if slot_names and slot_names + occ["empty"] + occ["ai"] >= 3:
+        return slot_text
+    box_text = ocr_image(crop_image_to_region(img, box_region),
+                         OCR_FULL_CONFIG)
+    return box_text if len(names_from_box_text(box_text)) > slot_names \
+        else slot_text
 
 
 def grab_screen_image():

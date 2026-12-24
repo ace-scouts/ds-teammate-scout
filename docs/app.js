@@ -1000,6 +1000,10 @@ function ocrRegionsLabel(regions) {
  * Race dropdown excluded: including it collapsed name conf to 0.
  * Clan second line excluded; bare name is the lookup key. */
 const OCR_WORD_MIN_CONFIDENCE = 60;
+const OCR_WORD_RESCUE_CONFIDENCE = 35; // live video frames read
+                                      // weaker than screenshots;
+                                      // rescue best words when the
+                                      // 60 gate empties a crop
 const OCR_SLOT_PSM = "7";
 const OCR_FULL_PSM = "11";
 const OCR_DAWG_CONFIG = { load_system_dawg: "0",
@@ -1007,27 +1011,33 @@ const OCR_DAWG_CONFIG = { load_system_dawg: "0",
 function slotCropRegions(boxRegion) {
   // 3 name-line crops inside one team box, frame fractions.
   // Geometry from the 4K shot: header ~17% of box height, slot
-  // bands 27.5% each, name line upper 62% of a band (EMPTY sits
-  // mid-band and still reads), name column 9%-72% of box width
-  // (portrait left, race dropdown right both excluded).
+  // bands 27.5% each, name column 9%-72% of box width (portrait
+  // left, race dropdown right both excluded). Crop is 78% of the
+  // band starting slightly high: live window capture can offset
+  // fractions (title bar / letterbox) and the original 62% crop
+  // missed names entirely on Josh's live screen Dec 24 while the
+  // exact screenshot read 6/6. Clan line may enter the crop;
+  // parser strips it.
   const r = normalizeOcrRegion(boxRegion);
   if (!r) return null;
   return [0, 1, 2].map((slot) => ({
     x: r.x + r.w * 0.09,
-    y: r.y + r.h * (0.17 + slot * 0.275),
+    y: r.y + r.h * (0.145 + slot * 0.275),
     w: r.w * 0.63,
-    h: r.h * 0.275 * 0.62,
+    h: r.h * 0.275 * 0.78,
   }));
 }
-function ocrWordsFromData(data) {
+function ocrWordsFromData(data, minConfidence) {
   // Flatten tesseract.js blocks output to confident words only.
+  const min = minConfidence === undefined
+    ? OCR_WORD_MIN_CONFIDENCE : minConfidence;
   const words = [];
   for (const block of (data && data.blocks) || []) {
     for (const para of block.paragraphs || []) {
       for (const line of para.lines || []) {
         for (const word of line.words || []) {
           if (word && word.text &&
-              Number(word.confidence) >= OCR_WORD_MIN_CONFIDENCE) {
+              Number(word.confidence) >= min) {
             words.push({ text: word.text,
                          confidence: Number(word.confidence),
                          bbox: word.bbox || null });
@@ -1042,17 +1052,24 @@ function ocrTextFromData(data) {
   // Confident words, line structure preserved when blocks exist;
   // plain text fallback for engines without blocks output.
   if (data && Array.isArray(data.blocks) && data.blocks.length) {
-    const lines = [];
-    for (const block of data.blocks) {
-      for (const para of block.paragraphs || []) {
-        for (const line of para.lines || []) {
-          const kept = (line.words || []).filter((w) => w && w.text &&
-            Number(w.confidence) >= OCR_WORD_MIN_CONFIDENCE);
-          if (kept.length) lines.push(kept.map((w) => w.text).join(" "));
+    const build = (min) => {
+      const lines = [];
+      for (const block of data.blocks) {
+        for (const para of block.paragraphs || []) {
+          for (const line of para.lines || []) {
+            const kept = (line.words || []).filter((w) => w && w.text &&
+              Number(w.confidence) >= min);
+            if (kept.length) lines.push(kept.map((w) => w.text).join(" "));
+          }
         }
       }
-    }
-    return lines.join("\n");
+      return lines.join("\n");
+    };
+    // Confidence rescue: a crop whose every word falls under the
+    // 60 gate (live video compression) still yields its best
+    // words; parser/guard structural checks reject garbage.
+    return build(OCR_WORD_MIN_CONFIDENCE) ||
+      build(OCR_WORD_RESCUE_CONFIDENCE);
   }
   return (data && data.text) || "";
 }
@@ -3483,7 +3500,14 @@ if (typeof document !== "undefined") {
       els.ocrDebug.classList.toggle("off", !ocrDebugOn);
       els.ocrDebug.classList.toggle("on", ocrDebugOn);
       els.ocrDebug.setAttribute("aria-pressed", String(ocrDebugOn));
-      if (els.ocrDebugOut) els.ocrDebugOut.hidden = !ocrDebugOn;
+      if (els.ocrDebugOut) {
+        els.ocrDebugOut.hidden = !ocrDebugOn;
+        if (ocrDebugOn) {
+          els.ocrDebugOut.textContent =
+            (watchState && watchState.lastDebugText) ||
+            "no OCR pass yet — join a lobby / wait for frame change";
+        }
+      }
     });
   }
   els.clear.addEventListener("click", () => {
@@ -3849,6 +3873,10 @@ if (typeof document !== "undefined") {
     return out;
   }
   async function ocrCanvas(canvas, quiet = false, psm = OCR_FULL_PSM) {
+    return (await ocrCanvasDetail(canvas, quiet, psm)).text;
+  }
+  async function ocrCanvasDetail(canvas, quiet = false,
+                                 psm = OCR_FULL_PSM) {
     console.debug("[screen-scan] OCR start",
                   `${canvas.width}x${canvas.height}`);
     const Tesseract = await loadTesseract();
@@ -3878,17 +3906,45 @@ if (typeof document !== "undefined") {
     const text = ocrTextFromData(data);
     console.debug("[screen-scan] OCR done,",
                   `${text.length} chars of text`);
-    return text;
+    return { text, words: ocrWordsFromData(data, 0),
+             raw: (data && data.text) || "" };
   }
-  async function ocrBoxSlots(frameCanvas, boxRegion, quiet = true) {
+  async function ocrBoxSlots(frameCanvas, boxRegion, quiet = true,
+                             debugSink = null) {
     // Per-slot name-line OCR (PSM 7): a slot crop cannot invent a
     // 4th player or merge rows. Returns box text, one slot/line.
+    // Fallback (Dec 24 live failure): if per-slot yields fewer
+    // names than whole-box PSM 11 OCR of the same box, use the
+    // box read — narrow crops are offset-sensitive on live
+    // window capture, the big box is not. Fallback runs only
+    // when per-slot looks poor (<3 names and no EMPTY evidence
+    // accounting for the gap), so the fast path stays fast.
     const lines = [];
     for (const slotRegion of slotCropRegions(boxRegion) || []) {
       const crop = cropCanvasToRegion(frameCanvas, slotRegion);
-      lines.push(await ocrCanvas(crop, quiet, OCR_SLOT_PSM));
+      const detail = await ocrCanvasDetail(crop, quiet, OCR_SLOT_PSM);
+      lines.push(detail.text);
+      if (debugSink) debugSink.push(
+        `slot crop ${crop.width}x${crop.height} @` +
+        `${slotRegion.x.toFixed(3)},${slotRegion.y.toFixed(3)} ` +
+        `words=[${detail.words.map((w) =>
+          `${w.text}:${Math.round(w.confidence)}`).join(" ")}] ` +
+        `-> ${JSON.stringify(detail.text)}`);
     }
-    return lines.join("\n");
+    const slotText = lines.join("\n");
+    const slotNames = namesFromBoxText(slotText).length;
+    const occ = boxOccupancyFromTexts([slotText, ""])[0];
+    const accounted = slotNames + occ.empty + occ.ai >= 3;
+    if (accounted && slotNames > 0) return slotText;
+    const boxCrop = cropCanvasToRegion(frameCanvas, boxRegion);
+    const boxDetail = await ocrCanvasDetail(boxCrop, quiet,
+                                            OCR_FULL_PSM);
+    const boxNames = namesFromBoxText(boxDetail.text).length;
+    if (debugSink) debugSink.push(
+      `box fallback ${boxCrop.width}x${boxCrop.height}: ` +
+      `slot names=${slotNames} box names=${boxNames} ` +
+      `-> ${boxNames > slotNames ? "BOX" : "slot"}`);
+    return boxNames > slotNames ? boxDetail.text : slotText;
   }
   function applyOcrText(text) {
     const names = extractNamesFromOcr(text);
@@ -4184,16 +4240,21 @@ if (typeof document !== "undefined") {
     const decision = guardWatchDecision(w.guard, watchRosterDecision(
       w.appliedKey, groups, selfName, boxTeams,
       boxTeams ? boxOccupancyFromTexts(texts) : null, slotTeams));
-    if (ocrDebugOn && els.ocrDebugOut) {
+    {
       const regions = normalizeOcrRegions(config.ocr_regions);
-      els.ocrDebugOut.textContent =
+      w.lastDebugText =
         `boxes: ${JSON.stringify(regions)}\n` +
         `ocr pass: ${w.lastOcrMs ?? "?"}ms\n` +
         `decision: ${decision.action}` +
         `${decision.reason ? " (" + decision.reason + ")" : ""}\n` +
         (slotTeams ? `slots: ${JSON.stringify(slotTeams)}\n` : "") +
+        ((w.ocrDebugLines || []).join("\n") +
+         (w.ocrDebugLines ? "\n" : "")) +
         texts.map((t, i) =>
           `--- box ${i + 1} raw ---\n${t || "(empty)"}`).join("\n");
+      if (ocrDebugOn && els.ocrDebugOut) {
+        els.ocrDebugOut.textContent = w.lastDebugText;
+      }
     }
     const when = new Date().toLocaleTimeString("en-GB");
     if (decision.action === "apply") {
@@ -4370,11 +4431,16 @@ if (typeof document !== "undefined") {
                   forced ? "(forced re-check)" : "(frame changed)");
     (async () => {
       const texts = [...w.boxTexts];
+      w.ocrDebugLines = [
+        `frame: video ${w.video.videoWidth}x${w.video.videoHeight}`];
       for (let i = 0; i < boxRegions.length; i++) {
         if (!toOcr[i]) continue;
         if (boxRegions[i]) {
           const frame = grabFrameCanvas(w.video, null);
-          texts[i] = await ocrBoxSlots(frame, boxRegions[i], true);
+          w.ocrDebugLines.push(
+            `box ${i + 1} frame canvas ${frame.width}x${frame.height}`);
+          texts[i] = await ocrBoxSlots(frame, boxRegions[i], true,
+                                       w.ocrDebugLines);
         } else {
           texts[i] = await ocrCanvas(
             grabFrameCanvas(w.video, null), true);
@@ -5003,6 +5069,7 @@ if (typeof module !== "undefined" && module.exports) {
     normalizeOcrRegions, ocrRegionsEqual, ocrRegionsLabel,
     signaturesChanged, slotCropRegions, ocrWordsFromData,
     ocrTextFromData, ocrUpscaleFactor, OCR_WORD_MIN_CONFIDENCE,
+    OCR_WORD_RESCUE_CONFIDENCE,
     OCR_SLOT_PSM, OCR_DAWG_CONFIG, namesFromBoxText, teamsFromBoxTexts, AUTO_PROXIES,
     boxOccupancyFromTexts,
     feedShouldYieldToWatch, GameStartDetector,
