@@ -1012,19 +1012,24 @@ function slotCropRegions(boxRegion) {
   // 3 name-line crops inside one team box, frame fractions.
   // Geometry from the 4K shot: header ~17% of box height, slot
   // bands 27.5% each, name column 9%-72% of box width (portrait
-  // left, race dropdown right both excluded). Crop is 78% of the
-  // band starting slightly high: live window capture can offset
+  // left, race dropdown right both excluded). Crop is a full band
+  // tall starting slightly high: live window capture can offset
   // fractions (title bar / letterbox) and the original 62% crop
   // missed names entirely on Josh's live screen Dec 24 while the
-  // exact screenshot read 6/6. Clan line may enter the crop;
-  // parser strips it.
+  // exact screenshot read 6/6. Full height matters at the bottom
+  // too (Dec 25): a clanless name sits vertically centered in
+  // its row (glyph bottom ~62% of the band) while name+clan sits
+  // high, so the 78% crop ending at 69% of the band clipped
+  // short clanless names ("Ares" dropped, 5/6 read). Clan line
+  // enters the crop; parser strips it. Crop still ends above
+  // the next band, so no next-slot name can merge in.
   const r = normalizeOcrRegion(boxRegion);
   if (!r) return null;
   return [0, 1, 2].map((slot) => ({
     x: r.x + r.w * 0.09,
     y: r.y + r.h * (0.145 + slot * 0.275),
     w: r.w * 0.63,
-    h: r.h * 0.275 * 0.78,
+    h: r.h * 0.275,
   }));
 }
 function ocrWordsFromData(data, minConfidence) {
@@ -1048,6 +1053,27 @@ function ocrWordsFromData(data, minConfidence) {
   }
   return words;
 }
+const OCR_NON_CANDIDATE_WORDS = new Set([
+  "team", "direct", "strike", "terran", "zerg", "protoss",
+  "random", "host", "pending", "race", "lobby", "public",
+  "private", "make", "waiting", "observer", "player",
+]);
+function ocrTextHasCandidate(text) {
+  // Does this OCR text hold a plausible player name (>=4 chars,
+  // clan tags and chrome don't count) or EMPTY/A.I. occupancy
+  // evidence? Decides whether the confidence rescue may run.
+  for (const raw of String(text || "").split(/\s+/)) {
+    const tok = raw.replace(/^[^A-Za-z<]+|[^A-Za-z0-9_>]+$/g, "");
+    if (!tok || /^<[^>]*>$/.test(tok)) continue; // clan tag alone
+    const bare = tok.replace(/\(.*$/, "").replace(/^<[^>]*>/, "");
+    if (/^(empty|a\.?i\.?|computer)$/i.test(bare)) return true;
+    if (/^[A-Za-z][A-Za-z0-9_]{3,}$/.test(bare) &&
+        !OCR_NON_CANDIDATE_WORDS.has(bare.toLowerCase())) {
+      return true;
+    }
+  }
+  return false;
+}
 function ocrTextFromData(data) {
   // Confident words, line structure preserved when blocks exist;
   // plain text fallback for engines without blocks output.
@@ -1065,11 +1091,18 @@ function ocrTextFromData(data) {
       }
       return lines.join("\n");
     };
-    // Confidence rescue: a crop whose every word falls under the
-    // 60 gate (live video compression) still yields its best
-    // words; parser/guard structural checks reject garbage.
-    return build(OCR_WORD_MIN_CONFIDENCE) ||
-      build(OCR_WORD_RESCUE_CONFIDENCE);
+    // Confidence rescue: when the 60 gate leaves no candidate
+    // name (live video compression reads weaker than
+    // screenshots), yield the best words >=35; parser/guard
+    // structural checks reject garbage. Candidate-aware since
+    // Dec 25: rescue used to require build(60) to be empty, so
+    // one high-confidence clan/chrome word in the crop
+    // suppressed rescue of a 35-59 name ("Ares" dropped). When
+    // build(60) already holds a candidate, no rescue — a weak
+    // second word (yahoolian:42 beside Jonas:87) stays out.
+    const strong = build(OCR_WORD_MIN_CONFIDENCE);
+    if (ocrTextHasCandidate(strong)) return strong;
+    return build(OCR_WORD_RESCUE_CONFIDENCE) || strong;
   }
   return (data && data.text) || "";
 }
@@ -5068,7 +5101,8 @@ if (typeof module !== "undefined" && module.exports) {
     ocrRegionFromDrag, ocrRegionEquals, ocrRegionLabel,
     normalizeOcrRegions, ocrRegionsEqual, ocrRegionsLabel,
     signaturesChanged, slotCropRegions, ocrWordsFromData,
-    ocrTextFromData, ocrUpscaleFactor, OCR_WORD_MIN_CONFIDENCE,
+    ocrTextFromData, ocrTextHasCandidate, ocrUpscaleFactor,
+    OCR_WORD_MIN_CONFIDENCE,
     OCR_WORD_RESCUE_CONFIDENCE,
     OCR_SLOT_PSM, OCR_DAWG_CONFIG, namesFromBoxText, teamsFromBoxTexts, AUTO_PROXIES,
     boxOccupancyFromTexts,

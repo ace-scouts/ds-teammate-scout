@@ -1752,6 +1752,28 @@ assert ds.ocr_text_from_data({
 assert ds.ocr_upscale_factor(55) == 2
 assert ds.ocr_upscale_factor(110) == 1
 assert ds.WATCH_SHRINK_CONFIRM_READS == 2
+# Dec 25 live miss: short clanless "Ares" dropped (5/6 read).
+# Crop must end well below a centered clanless name (~62% of
+# band) yet above the next band.
+_box = ds.DEFAULT_OCR_REGIONS[1]
+_s0 = ds.slot_crop_regions(_box)[0]
+_bottom = ((_s0["y"] + _s0["h"] - _box["y"]) / _box["h"] - 0.17) \
+    / 0.275
+assert 0.85 < _bottom < 1, _bottom
+# Rescue suppression: high-conf clan word must not block rescue
+# of a 35-59 name; weak invented word beside EMPTY stays out.
+assert "Ares" in ds.ocr_text_from_data({
+    "text": ["<CO19>", "Ares"], "conf": [90, 45],
+    "block_num": [1, 1], "par_num": [1, 1],
+    "line_num": [1, 1]})
+assert ds.ocr_text_from_data({
+    "text": ["EMPTY", "yahoolian"], "conf": [95, 42],
+    "block_num": [1, 1], "par_num": [1, 1],
+    "line_num": [1, 1]}) == "EMPTY"
+assert ds.teams_from_box_texts(
+    ["kegster\nMiVaTi\nHoppe", "Ares\nJonas\nBLITZ"],
+    "jonas") == [["kegster", "MiVaTi", "Hoppe"],
+                 ["Ares", "Jonas", "BLITZ"]]
 
 print("offline tests: ALL PASS")
 print("sample verdict:", v)

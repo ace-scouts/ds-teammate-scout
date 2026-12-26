@@ -2773,14 +2773,17 @@ OCR_FULL_CONFIG = ("--psm 11 -c load_system_dawg=0 "
 
 def slot_crop_regions(box_region):
     """3 name-line crops inside one team box (frame fractions).
-    Mirrors slotCropRegions in docs/app.js; A/B Dec 24 2026."""
+    Mirrors slotCropRegions in docs/app.js; A/B Dec 24 2026.
+    Full band height since Dec 25: a clanless name sits centered
+    in its row (glyph bottom ~62% of band), so the 78% crop
+    ending at 69% clipped short clanless names ("Ares")."""
     r = normalize_ocr_region(box_region)
     if not r:
         return None
     return [{"x": r["x"] + r["w"] * 0.09,
              "y": r["y"] + r["h"] * (0.145 + slot * 0.275),
              "w": r["w"] * 0.63,
-             "h": r["h"] * 0.275 * 0.78} for slot in range(3)]
+             "h": r["h"] * 0.275} for slot in range(3)]
 
 
 def ocr_upscale_factor(height):
@@ -2791,10 +2794,35 @@ def ocr_upscale_factor(height):
     return min(3, -(-110 // h))
 
 
+OCR_NON_CANDIDATE_WORDS = {
+    "team", "direct", "strike", "terran", "zerg", "protoss",
+    "random", "host", "pending", "race", "lobby", "public",
+    "private", "make", "waiting", "observer", "player",
+}
+
+
+def ocr_text_has_candidate(text):
+    """Plausible player name (>=4 chars; clan/chrome don't count)
+    or EMPTY/A.I. occupancy evidence in OCR text. Mirrors web."""
+    for raw in (text or "").split():
+        tok = re.sub(r"^[^A-Za-z<]+|[^A-Za-z0-9_>]+$", "", raw)
+        if not tok or re.fullmatch(r"<[^>]*>", tok):
+            continue  # clan tag alone
+        bare = re.sub(r"^<[^>]*>", "", re.sub(r"\(.*$", "", tok))
+        if re.fullmatch(r"(empty|a\.?i\.?|computer)", bare, re.I):
+            return True
+        if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,}", bare) and \
+                bare.lower() not in OCR_NON_CANDIDATE_WORDS:
+            return True
+    return False
+
+
 def ocr_text_from_data(data):
     """pytesseract image_to_data dict -> confident words by line.
-    Confidence rescue mirrors web: if the 60 gate empties the
-    crop, best words >=35 still yield text."""
+    Confidence rescue mirrors web: when the 60 gate leaves no
+    candidate name, best words >=35 still yield text (candidate-
+    aware since Dec 25 — one high-conf clan/chrome word used to
+    suppress rescue of a 35-59 name)."""
     def build(min_conf):
         lines = {}
         for i, text in enumerate(data.get("text") or []):
@@ -2808,8 +2836,10 @@ def ocr_text_from_data(data):
                        data.get("line_num", [0] * 999)[i])
                 lines.setdefault(key, []).append(text)
         return "\n".join(" ".join(v) for v in lines.values())
-    return build(OCR_WORD_MIN_CONFIDENCE) or build(
-        OCR_WORD_RESCUE_CONFIDENCE)
+    strong = build(OCR_WORD_MIN_CONFIDENCE)
+    if ocr_text_has_candidate(strong):
+        return strong
+    return build(OCR_WORD_RESCUE_CONFIDENCE) or strong
 
 
 def crop_image_to_region(img, region):

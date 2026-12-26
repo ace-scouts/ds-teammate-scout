@@ -672,6 +672,34 @@ assert.deepStrictEqual(app.extractNamesFromOcr(
   assert.ok(slots[2].y + slots[2].h <=
             app.DEFAULT_OCR_REGIONS[0].y +
             app.DEFAULT_OCR_REGIONS[0].h + 1e-9);
+  // Dec 25 live miss: short clanless "Ares" (Team 2 slot 1)
+  // dropped, 5/6 read. Clanless names sit centered in the row
+  // (glyph bottom ~62% of band); crop must end well below that
+  // yet above the next band.
+  const box = app.DEFAULT_OCR_REGIONS[1];
+  const s0 = app.slotCropRegions(box)[0];
+  const bottomBandPct = ((s0.y + s0.h - box.y) / box.h - 0.17) /
+    0.275;
+  assert.ok(bottomBandPct > 0.85 && bottomBandPct < 1,
+    `slot crop bottom at ${bottomBandPct} of band`);
+  // Rescue suppression: high-conf clan word must not block
+  // rescue of a 35-59 name in the same crop.
+  const ares = { blocks: [{ paragraphs: [{ lines: [
+    { words: [{ text: "<CO19>", confidence: 90 },
+              { text: "Ares", confidence: 45 }] }] }] }] };
+  assert.ok(app.ocrTextFromData(ares).includes("Ares"));
+  // ...but a weak invented word beside a strong real name
+  // still stays out (yahoolian guard above), and EMPTY counts
+  // as evidence so no rescue invents a name into an empty slot.
+  const emptySlot = { blocks: [{ paragraphs: [{ lines: [
+    { words: [{ text: "EMPTY", confidence: 95 },
+              { text: "yahoolian", confidence: 42 }] }] }] }] };
+  assert.strictEqual(app.ocrTextFromData(emptySlot), "EMPTY");
+  // Full Dec 25 lobby parses 6/6, Ares included.
+  assert.deepStrictEqual(app.teamsFromBoxTexts(
+    ["kegster\nMiVaTi\nHoppe", "Ares\nJonas\nBLITZ"], "jonas"),
+    [["kegster", "MiVaTi", "Hoppe"],
+     ["Ares", "Jonas", "BLITZ"]]);
 }
 
 
