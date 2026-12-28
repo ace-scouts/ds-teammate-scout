@@ -286,10 +286,15 @@ assert.deepStrictEqual(app.extractNamesFromOcr(
   }
   const g4 = app.guardWatchDecision(guard, dec(partial, g1.key));
   assert.strictEqual(g4.action, "apply");
-  assert.strictEqual(g4.names.length, 5);
-  // growth + team switch apply immediately
+  // Union merge (Dec 27): MateB unread twice with no EMPTY
+  // evidence carries over instead of being cleared — the
+  // roster stays 6 until EMPTY/a new lobby removes them.
+  assert.strictEqual(g4.names.length, 6);
+  assert.deepStrictEqual(g4.teams, full);
+  // growth + team switch apply immediately (full read after
+  // the merge is the same roster: unchanged, not a re-apply)
   const g5 = app.guardWatchDecision(guard, dec(full, g4.key));
-  assert.strictEqual(g5.action, "apply");
+  assert.strictEqual(g5.action, "unchanged");
   const switched = [["Jonas", "MateB", "OppA"], ["ZeROW", "OppB", "OppC"]];
   const g6 = app.guardWatchDecision(guard, dec(switched, g5.key));
   assert.strictEqual(g6.action, "apply");
@@ -322,6 +327,55 @@ assert.deepStrictEqual(app.extractNamesFromOcr(
     "XDwowXD Protoss\nXotag\n<DirekS>\nRandom\nEMPTY",
     "Mogis(Host) Random\nRainWizard Protoss\nBloodStorm Random"])[0],
     ["XDwowXD", "<DirekS> Xotag"]);
+  // Union merge (Josh Dec 27: "OCR cleared my good data of
+  // nosyturnip"): feed-seeded roster, weak OCR read missing
+  // NosyTurnip and ZON — both carry over, nothing cleared.
+  const gMerge = app.createWatchGuard();
+  const feedRoster = [["NosyTurnip", "Jonas", "ZON"],
+                      ["HappyBurrow"]];
+  const m1 = app.guardWatchDecision(gMerge, dec(feedRoster));
+  assert.strictEqual(m1.action, "apply");
+  const weakRead = [["Jonas"], ["HappyBurrow"]];
+  // First weak read holds (shrink confirms); the established
+  // feed roster stays on screen, nothing cleared.
+  const mHold = app.guardWatchDecision(gMerge,
+    dec(weakRead, m1.key));
+  assert.strictEqual(mHold.action, "hold");
+  assert.deepStrictEqual(mHold.teams, feedRoster);
+  // Confirming weak read applies WITH the union merge:
+  // NosyTurnip and ZON carry over instead of vanishing.
+  const m2 = app.guardWatchDecision(gMerge, dec(weakRead, m1.key));
+  assert.strictEqual(m2.action, "apply");
+  assert.deepStrictEqual(m2.teams, feedRoster);
+  assert.strictEqual(m2.merged, 2);
+  // EMPTY evidence removes a real leaver: ZON's slot reads
+  // EMPTY, so ZON is not resurrected.
+  const zonLeft = app.watchRosterDecision(m2.key,
+    [["NosyTurnip", "Jonas"], ["HappyBurrow"]], "jonas", true,
+    [{ empty: 1, ai: 0, expected: 2 },
+     { empty: 2, ai: 0, expected: 1 }],
+    [[{ name: "NosyTurnip", state: "player", race: null },
+      { name: "Jonas", state: "player", race: null },
+      { name: null, state: "empty", race: null }],
+     [{ name: "HappyBurrow", state: "player", race: null },
+      { name: null, state: "empty", race: null },
+      { name: null, state: "empty", race: null }]]);
+  // Shrink confirms once (hold keeps the merged roster),
+  // then applies without resurrecting ZON.
+  const m3hold = app.guardWatchDecision(gMerge, zonLeft);
+  assert.strictEqual(m3hold.action, "hold");
+  const m3 = app.guardWatchDecision(gMerge, zonLeft);
+  assert.strictEqual(m3.action, "apply");
+  assert.deepStrictEqual(m3.teams,
+    [["NosyTurnip", "Jonas"], ["HappyBurrow"]]);
+  // New lobby (<2 established names still read): no merge,
+  // stale names do not follow Josh into the next lobby.
+  const m4 = app.guardWatchDecision(gMerge,
+    dec([["Jonas", "NewMate", "NewMate2"],
+         ["OppX", "OppY", "OppZ"]], m3.key));
+  assert.strictEqual(m4.action, "apply");
+  assert.deepStrictEqual(m4.teams,
+    [["Jonas", "NewMate", "NewMate2"], ["OppX", "OppY", "OppZ"]]);
 }
 
 // --- EMPTY-slot occupancy trigger (Josh, Dec 23 2026)

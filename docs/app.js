@@ -1481,12 +1481,18 @@ function watchRosterDecision(prevKey, groups, selfName, boxTeams = false,
         (b, i) => occupancy[i] && boxEvidence(b, i) &&
                   b.length < occupancy[i].expected)) {
       return { action: "partial", reason: "incomplete-box",
-               key, teams, names, occupancy, slots: orientedSlots,
-               selfName };
+               key, teams, names,
+               occupancy: teams[0] === blocks[1]
+                 ? [occupancy[1], occupancy[0]] : occupancy,
+               slots: orientedSlots, selfName };
     }
+    const orientedOccupancy = occupancy
+      ? (teams[0] === blocks[1] ? [occupancy[1], occupancy[0]]
+         : occupancy)
+      : null;
     return { action: key === prevKey ? "unchanged" : "apply",
              reason: null, key, teams, names, slots: orientedSlots,
-             selfName };
+             occupancy: orientedOccupancy, selfName };
   }
   const clean = (groups || []).filter((g) => g && g.length);
   const names = clean.flat().slice(0, 12);
@@ -1538,6 +1544,96 @@ function createWatchGuard() {
   return { appliedTeams: null, appliedKey: null, appliedAt: null,
            appliedSlots: null, staleSince: null,
            pendingKey: null, pendingCount: 0, unusableCount: 0 };
+}
+function mergeEstablishedNames(appliedTeams, decision) {
+  // Union merge (Josh, Dec 27 2026: "OCR cleared my good data
+  // of nosyturnip"): feed scan had the exact roster, then a
+  // weaker OCR read replaced it wholesale and the good names
+  // were gone. Latest-read-wins is right for joins/leaves, but
+  // a name the new read simply FAILED to read must not vanish
+  // on one pass. Same lobby (>=2 established names still read,
+  // exact or one-char fuzzy): carry missing established names
+  // at their established lane until EMPTY/A.I. evidence or a
+  // new lobby removes them. <2 still read = new lobby, no
+  // merge; stale names have no slot to live in.
+  const applied = appliedTeams || [];
+  const readTeams = (decision.teams || []).map((t) => [...t]);
+  const teams = readTeams.map((t) => [...t]);
+  const flat = applied.flat();
+  const readNames = readTeams.flat();
+  const stillRead = flat.filter((n) => readNames.some(
+    (r) => ocrNameMatches(r, n))).length;
+  if (stillRead < 2) return { teams, merged: 0 };
+  const slots = decision.slots || null;
+  const norm = normalizeOcrName;
+  // Claim read names for established names, exact first then
+  // fuzzy, globally across both teams: a switcher is read,
+  // just on the other team, and one read name must never
+  // satisfy two established names (OppA/OppB are one char
+  // apart and fuzzy-match each other).
+  const claimed = new Set();
+  const claim = (name, exactOnly) => {
+    for (let ti = 0; ti < readTeams.length; ti++) {
+      const hit = readTeams[ti].find((r) => !claimed.has(r) &&
+        (exactOnly ? norm(r) === norm(name)
+                   : ocrNameMatches(r, name)));
+      if (hit) { claimed.add(hit); return { hit, team: ti }; }
+    }
+    return null;
+  };
+  const placement = new Map(); // established name -> {hit, team}
+  for (const name of flat) {
+    const c = claim(name, true);
+    if (c) placement.set(name, c);
+  }
+  for (const name of flat) {
+    if (placement.has(name)) continue;
+    const c = claim(name, false);
+    if (c) placement.set(name, c);
+  }
+  let merged = 0;
+  applied.forEach((team, ti) => {
+    // Established lane order is the spine; read-only names
+    // (joiners) slot in at their read position relative to
+    // the spine names around them.
+    const spine = [];
+    for (const name of team) {
+      const placed = placement.get(name);
+      if (placed) {
+        if (placed.team === ti) spine.push(placed.hit);
+        continue; // switched teams: read assignment wins
+      }
+      // Not read anywhere. EMPTY/A.I. ground truth: if this
+      // team's slots account for the gap with non-player
+      // slots, the player really left — do not resurrect.
+      const teamSlots = slots && slots[ti];
+      const occ = decision.occupancy && decision.occupancy[ti];
+      const nonPlayer = teamSlots
+        ? teamSlots.filter(
+            (s) => s.state === "empty" || s.state === "ai").length
+        : occ ? occ.empty + occ.ai : 0;
+      if (readTeams[ti].length + nonPlayer >= 3) continue;
+      spine.push(name);
+      merged++;
+    }
+    // Interleave: walk the read order; spine names keep their
+    // relative order, joiners appear where read. Carried
+    // (unread) spine names keep their spine position.
+    const result = [];
+    const spineLeft = [...spine];
+    for (const readName of readTeams[ti]) {
+      const idx = spineLeft.findIndex(
+        (s) => norm(s) === norm(readName));
+      if (idx >= 0) {
+        result.push(...spineLeft.splice(0, idx + 1));
+      } else if (!result.some((r) => norm(r) === norm(readName))) {
+        result.push(readName);
+      }
+    }
+    result.push(...spineLeft);
+    teams[ti] = result.slice(0, 3);
+  });
+  return { teams, merged };
 }
 function guardWatchDecision(guard, decision, nowMs = Date.now()) {
   // Regression guard (Josh, Dec 23 2026: static full lobby, watch
@@ -1645,6 +1741,24 @@ function guardWatchDecision(guard, decision, nowMs = Date.now()) {
       (n) => ocrNameMatches(n, dec.selfName));
     return had && !has;
   };
+  const applyMerged = (dec, extra = {}) => {
+    // Union merge before applying (Dec 27 nosyturnip): a name
+    // this read failed to read carries over from the
+    // established roster instead of being cleared by it.
+    const { teams, merged } = guard.appliedTeams
+      ? mergeEstablishedNames(guard.appliedTeams, dec)
+      : { teams: dec.teams, merged: 0 };
+    const key = teams.map((block) => block.map(
+      (n) => stripClan(n).toLowerCase()).join(",")).join("|");
+    guard.appliedTeams = teams;
+    guard.appliedKey = key;
+    guard.appliedAt = nowMs;
+    guard.appliedSlots = dec.slots || null;
+    guard.pendingKey = null;
+    guard.pendingCount = 0;
+    return { ...dec, action: "apply", reason: null, teams, key,
+             names: teams.flat(), merged, ...extra };
+  };
   if (decision.action === "partial") {
     // Incomplete box read (names < 3 - EMPTY - A.I.). Speed rule
     // (Josh Dec 23 2026 23:41 "way too slow"): a partial read that
@@ -1660,25 +1774,12 @@ function guardWatchDecision(guard, decision, nowMs = Date.now()) {
     const selfLost0 = selfLost(guard.appliedTeams, decision);
     if (!guard.appliedTeams || gained0 >= 2 ||
         (!selfLost0 && newNames0.size >= appliedNames0.size)) {
-      guard.appliedTeams = decision.teams;
-      guard.appliedKey = decision.key;
-      guard.appliedAt = nowMs;
-      guard.appliedSlots = decision.slots || null;
-      guard.pendingKey = null;
-      guard.pendingCount = 0;
-      return { ...decision, action: "apply", reason: null,
-               provisional: true };
+      return applyMerged(decision, { provisional: true });
     }
     if (guard.pendingKey === decision.key) guard.pendingCount++;
     else { guard.pendingKey = decision.key; guard.pendingCount = 1; }
     if (guard.pendingCount >= WATCH_SHRINK_CONFIRM_READS) {
-      guard.appliedTeams = decision.teams;
-      guard.appliedKey = decision.key;
-      guard.appliedAt = nowMs;
-      guard.appliedSlots = decision.slots || null;
-      guard.pendingKey = null;
-      guard.pendingCount = 0;
-      return { ...decision, action: "apply", reason: null };
+      return applyMerged(decision);
     }
     if (guard.appliedTeams) {
       return { action: "hold", reason: "incomplete-box",
@@ -1709,24 +1810,12 @@ function guardWatchDecision(guard, decision, nowMs = Date.now()) {
   if (gainedNames >= 2 ||
       (!selfLost(applied, decision) &&
        newNames.size >= appliedNames.size)) {
-    guard.appliedTeams = decision.teams;
-    guard.appliedKey = decision.key;
-    guard.appliedAt = nowMs;
-    guard.appliedSlots = decision.slots || null;
-    guard.pendingKey = null;
-    guard.pendingCount = 0;
-    return decision;
+    return applyMerged(decision);
   }
   if (guard.pendingKey === decision.key) guard.pendingCount++;
   else { guard.pendingKey = decision.key; guard.pendingCount = 1; }
   if (guard.pendingCount >= WATCH_SHRINK_CONFIRM_READS) {
-    guard.appliedTeams = decision.teams;
-    guard.appliedKey = decision.key;
-    guard.appliedAt = nowMs;
-    guard.appliedSlots = decision.slots || null;
-    guard.pendingKey = null;
-    guard.pendingCount = 0;
-    return decision;
+    return applyMerged(decision);
   }
   return { action: "hold", reason: "regression-guard",
            key: guard.appliedKey, teams: guard.appliedTeams,
@@ -3395,6 +3484,25 @@ if (typeof document !== "undefined") {
         } else session = currentSession;
         if (session !== currentSession) alertTracker.reset();
         currentSession = session;
+        // Seed the watch guard with feed ground truth (Dec 27
+        // nosyturnip): Watch armed but no roster yet means the
+        // first OCR read would otherwise replace this exact
+        // feed roster wholesale. Seeded, the union merge
+        // carries feed names through weak OCR reads.
+        if (watchState && !watchState.hasRoster) {
+          if (!watchState.guard) {
+            watchState.guard = createWatchGuard();
+          }
+          const feedNames = ["Your team", "Opponents"].map(
+            (label) => (named[label] || []).map(
+              (item) => Array.isArray(item) ? item[0] : item));
+          watchState.guard.appliedTeams = feedNames;
+          watchState.guard.appliedKey = feedNames.map((block) =>
+            block.map((n) => stripClan(n).toLowerCase())
+              .join(",")).join("|");
+          watchState.guard.appliedAt = Date.now();
+          watchState.appliedKey = watchState.guard.appliedKey;
+        }
         history.recordLobby(named, session, config.battletag);
         if (manual || changed) rosterSource = "lobby";
         wasInLobby = true;
@@ -5113,7 +5221,8 @@ if (typeof module !== "undefined" && module.exports) {
     screenCaptureErrorText, SCREEN_PICKER_TIMEOUT_MS,
     displayMediaConstraints, frameSignature, frameChangeRatio,
     frameChanged, orientOcrTeams, watchRosterDecision,
-    createWatchGuard, guardWatchDecision, WATCH_SHRINK_CONFIRM_READS,
+    createWatchGuard, guardWatchDecision, mergeEstablishedNames,
+    WATCH_SHRINK_CONFIRM_READS,
     WATCH_GUARD_STALE_MS, WATCH_CLEAR_LAG_MS,
     ocrNameMatches, isOcrFragmentName, isOcrChromeFuzzy, trimNamesToCap, slotsFromBoxText, slotsFromBoxTexts,
     teamsFromSlots, slotTransition, lobbyFingerprint,
