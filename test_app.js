@@ -700,6 +700,20 @@ assert.deepStrictEqual(app.extractNamesFromOcr(
     ["kegster\nMiVaTi\nHoppe", "Ares\nJonas\nBLITZ"], "jonas"),
     [["kegster", "MiVaTi", "Hoppe"],
      ["Ares", "Jonas", "BLITZ"]]);
+  // Dec 27 live miss: color crop at 1920-wide frame scale read
+  // "Gi:21" for Jonas(Host); grayscale read 92. Preprocess must
+  // strip chroma (cyan name on navy) before OCR.
+  const px = new Uint8ClampedArray([
+    120, 200, 230, 255,   // cyan-ish name pixel
+    10, 25, 45, 255,      // navy panel pixel
+  ]);
+  app.ocrGrayscaleRgba(px);
+  assert.strictEqual(px[0], px[1]);
+  assert.strictEqual(px[1], px[2]);
+  assert.strictEqual(px[4], px[5]);
+  assert.strictEqual(px[5], px[6]);
+  assert.strictEqual(px[3], 255);  // alpha untouched
+  assert.ok(px[0] > px[4]);       // name stays brighter
 }
 
 

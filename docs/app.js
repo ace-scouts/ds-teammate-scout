@@ -995,10 +995,16 @@ function ocrRegionsLabel(regions) {
  * >=60. A/B: old box PSM11 missed Jonas entirely; per-slot raw
  * read Jonas(Host) 87 + EMPTY 94-96 at 4K. At 1080p raw name
  * confidence fell to 13; upscale-to-~110px + border restored 90.
- * Invert/grayscale HURT (EMPTY reads broke, name conf 8) — not
- * used despite the research prior; color upscale+border won.
  * Race dropdown excluded: including it collapsed name conf to 0.
- * Clan second line excluded; bare name is the lookup key. */
+ * Clan second line excluded; bare name is the lookup key.
+ * Dec 27 live retest overturned the color choice: the frame is
+ * downscaled 3840->1920 before cropping, and at that scale the
+ * COLOR crop read "Gi:21" for Jonas(Host) while the same crop
+ * in GRAYSCALE read "Jonas(Host):92" (EMPTY 95 either way).
+ * The Dec 24 "grayscale hurts" result was at full 4K and does
+ * not survive the downscale; cyan-on-navy chroma is what
+ * tesseract chokes on. Preprocess is grayscale + upscale +
+ * black border now (see ocrGrayscaleRgba). */
 const OCR_WORD_MIN_CONFIDENCE = 60;
 const OCR_WORD_RESCUE_CONFIDENCE = 35; // live video frames read
                                       // weaker than screenshots;
@@ -1112,6 +1118,17 @@ function ocrUpscaleFactor(height) {
   const h = Number(height) || 0;
   if (h <= 0 || h >= 100) return 1;
   return Math.min(3, Math.ceil(110 / h));
+}
+function ocrGrayscaleRgba(rgba) {
+  // In-place RGBA -> grayscale (BT.601 luma, alpha untouched).
+  // Dec 27: color crops at the live 1920-wide frame scale read
+  // garbage ("Gi:21" for Jonas(Host)); grayscale read 92.
+  for (let i = 0; i + 3 < rgba.length; i += 4) {
+    const lum = (rgba[i] * 299 + rgba[i + 1] * 587 +
+                 rgba[i + 2] * 114) / 1000;
+    rgba[i] = rgba[i + 1] = rgba[i + 2] = lum;
+  }
+  return rgba;
 }
 function signaturesChanged(a, b) {
   // Per-box change detection: a = [sig,...] now, b = at last OCR.
@@ -3890,8 +3907,11 @@ if (typeof document !== "undefined") {
     });
   }
   function preprocessOcrCanvas(canvas) {
-    // Upscale small crops + black border (A/B winner Dec 24;
-    // invert/grayscale broke EMPTY and name confidence).
+    // Grayscale + upscale small crops + black border. Grayscale
+    // is the Dec 27 fix: at the live 1920-wide frame scale the
+    // color crop read "Gi:21" for Jonas(Host), grayscale 92
+    // (EMPTY unaffected, 95 both ways). The Dec 24 color win
+    // was measured at full 4K, which the live path never sees.
     const factor = ocrUpscaleFactor(canvas.height);
     const border = 10;
     const out = document.createElement("canvas");
@@ -3903,6 +3923,9 @@ if (typeof document !== "undefined") {
     ctx.imageSmoothingEnabled = true;
     ctx.drawImage(canvas, border, border,
                   canvas.width * factor, canvas.height * factor);
+    const img = ctx.getImageData(0, 0, out.width, out.height);
+    ocrGrayscaleRgba(img.data);
+    ctx.putImageData(img, 0, 0);
     return out;
   }
   async function ocrCanvas(canvas, quiet = false, psm = OCR_FULL_PSM) {
@@ -5102,6 +5125,7 @@ if (typeof module !== "undefined" && module.exports) {
     normalizeOcrRegions, ocrRegionsEqual, ocrRegionsLabel,
     signaturesChanged, slotCropRegions, ocrWordsFromData,
     ocrTextFromData, ocrTextHasCandidate, ocrUpscaleFactor,
+    ocrGrayscaleRgba,
     OCR_WORD_MIN_CONFIDENCE,
     OCR_WORD_RESCUE_CONFIDENCE,
     OCR_SLOT_PSM, OCR_DAWG_CONFIG, namesFromBoxText, teamsFromBoxTexts, AUTO_PROXIES,

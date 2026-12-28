@@ -2853,16 +2853,17 @@ def crop_image_to_region(img, region):
 
 
 def preprocess_ocr_image(img):
-    """Upscale + black border (A/B winner Dec 24; invert/grayscale
-    broke EMPTY reads and name confidence)."""
+    """Grayscale + upscale + black border. Grayscale is the
+    Dec 27 fix (web parity): at the live 1920-wide frame scale
+    the color crop read "Gi:21" for Jonas(Host), grayscale 92;
+    the Dec 24 color win was measured at full 4K."""
     from PIL import Image, ImageOps
     factor = ocr_upscale_factor(img.height)
-    out = img
+    out = img.convert("L").convert("RGB")
     if factor > 1:
         out = out.resize((out.width * factor, out.height * factor),
                          Image.LANCZOS)
-    return ImageOps.expand(out, border=10, fill=(0, 0, 0)
-                           if out.mode == "RGB" else 0)
+    return ImageOps.expand(out, border=10, fill=(0, 0, 0))
 
 
 def ocr_image(img, config=OCR_FULL_CONFIG):
