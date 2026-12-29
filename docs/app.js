@@ -2070,6 +2070,22 @@ function namesFromBoxText(text, selfName = "") {
   const hasSlotEvidence = occ.empty > 0 || occ.ai > 0;
   return trimNamesToCap(names, hasSlotEvidence ? occ.expected : 3, selfName);
 }
+function chooseBoxOcrText(slotText, boxText, selfName = "") {
+  // Whole-box fallback wins on more names, OR when it contains
+  // the self name the slot crops missed (Dec 28 live: Jonas's
+  // slot crop read only "<CO19> )", Potato/OguriCap read clean,
+  // counts tied 2-2, slot text won, decision went self-absent
+  // and the roster froze stale). Self presence is the signal
+  // that matters; a tie without self stays slot (lane order).
+  const slotNames = namesFromBoxText(slotText, selfName);
+  const boxNames = namesFromBoxText(boxText, selfName);
+  const self = String(selfName || "").toLowerCase();
+  const hasSelf = (names) => Boolean(self) && names.some(
+    (n) => stripClan(n).toLowerCase() === self);
+  if (boxNames.length > slotNames.length) return boxText;
+  if (hasSelf(boxNames) && !hasSelf(slotNames)) return boxText;
+  return slotText;
+}
 function teamsFromBoxTexts(texts, selfName = "") {
   // [team1BoxText, team2BoxText] -> [team1Names, team2Names].
   // Box identity is the team assignment, every read, no caching.
@@ -4103,12 +4119,14 @@ if (typeof document !== "undefined") {
     const boxCrop = cropCanvasToRegion(frameCanvas, boxRegion);
     const boxDetail = await ocrCanvasDetail(boxCrop, quiet,
                                             OCR_FULL_PSM);
-    const boxNames = namesFromBoxText(boxDetail.text).length;
+    const selfName = stripClan(els.tag.value).toLowerCase();
+    const boxNames = namesFromBoxText(boxDetail.text, selfName).length;
+    const chosen = chooseBoxOcrText(slotText, boxDetail.text, selfName);
     if (debugSink) debugSink.push(
       `box fallback ${boxCrop.width}x${boxCrop.height}: ` +
       `slot names=${slotNames} box names=${boxNames} ` +
-      `-> ${boxNames > slotNames ? "BOX" : "slot"}`);
-    return boxNames > slotNames ? boxDetail.text : slotText;
+      `-> ${chosen === boxDetail.text ? "BOX" : "slot"}`);
+    return chosen;
   }
   function applyOcrText(text) {
     const names = extractNamesFromOcr(text);
@@ -5237,7 +5255,7 @@ if (typeof module !== "undefined" && module.exports) {
     ocrGrayscaleRgba,
     OCR_WORD_MIN_CONFIDENCE,
     OCR_WORD_RESCUE_CONFIDENCE,
-    OCR_SLOT_PSM, OCR_DAWG_CONFIG, namesFromBoxText, teamsFromBoxTexts, AUTO_PROXIES,
+    OCR_SLOT_PSM, OCR_DAWG_CONFIG, namesFromBoxText, chooseBoxOcrText, teamsFromBoxTexts, AUTO_PROXIES,
     boxOccupancyFromTexts,
     feedShouldYieldToWatch, GameStartDetector,
     GAME_START_FEED_GONE_MS, GAME_START_WATCH_GONE_MS,

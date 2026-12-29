@@ -768,6 +768,22 @@ assert.deepStrictEqual(app.extractNamesFromOcr(
   assert.strictEqual(px[5], px[6]);
   assert.strictEqual(px[3], 255);  // alpha untouched
   assert.ok(px[0] > px[4]);       // name stays brighter
+  // Dec 28 live: Jonas slot crop read only "<CO19> )", Potato and
+  // OguriCap read clean; box fallback tied 2-2 and slot text won,
+  // so self went absent and the roster froze stale. Box text
+  // containing self must win the tie.
+  const slotTie = "<CO19> )\nPotato\nOguriCap Pending...";
+  const boxTie = "Team 1\nJonas (Host)\nPotato\nOguriCap";
+  assert.strictEqual(
+    app.chooseBoxOcrText(slotTie, boxTie, "jonas"), boxTie);
+  // Tie without self in either: slot text keeps lane order.
+  assert.strictEqual(app.chooseBoxOcrText(
+    "Potato\nOguriCap", "OguriCap\nPotato", "jonas"),
+    "Potato\nOguriCap");
+  // More box names still wins outright.
+  assert.strictEqual(app.chooseBoxOcrText(
+    "Potato", "Potato\nOguriCap", "jonas"),
+    "Potato\nOguriCap");
 }
 
 
