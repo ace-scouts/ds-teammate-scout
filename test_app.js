@@ -799,6 +799,34 @@ assert.deepStrictEqual(app.extractNamesFromOcr(
   assert.deepStrictEqual(app.teamsFromBoxTexts(
     ["Jonas (Host)\n<CO19> )\norion", "EMPTY"], "jonas"),
     [["Jonas", "orion"], []]);
+  // Watchdog (promised Dec 28): a busy OCR pass past the stall
+  // budget is hung; a normal ~0.5s pass and an idle watch are not.
+  const t0 = 1000000;
+  assert.strictEqual(app.watchOcrStalled(
+    { ocrBusy: true, ocrStartedAt: t0 },
+    t0 + app.WATCH_OCR_STALL_MS - 1), false);
+  assert.strictEqual(app.watchOcrStalled(
+    { ocrBusy: true, ocrStartedAt: t0 },
+    t0 + app.WATCH_OCR_STALL_MS), true);
+  assert.strictEqual(app.watchOcrStalled(
+    { ocrBusy: false, ocrStartedAt: t0 },
+    t0 + app.WATCH_OCR_STALL_MS * 4), false);
+  assert.strictEqual(app.watchOcrStalled(null, t0), false);
+  // Stale-clear lag enforced from the frame loop when the
+  // background timer throttles: expires only with a roster held
+  // stale for the full lag.
+  assert.strictEqual(app.watchStaleExpired(
+    { hasRoster: true, guard: { staleSince: t0 } },
+    t0 + app.WATCH_CLEAR_LAG_MS - 1), false);
+  assert.strictEqual(app.watchStaleExpired(
+    { hasRoster: true, guard: { staleSince: t0 } },
+    t0 + app.WATCH_CLEAR_LAG_MS), true);
+  assert.strictEqual(app.watchStaleExpired(
+    { hasRoster: true, guard: { staleSince: null } },
+    t0 + app.WATCH_CLEAR_LAG_MS * 4), false);
+  assert.strictEqual(app.watchStaleExpired(
+    { hasRoster: false, guard: { staleSince: t0 } },
+    t0 + app.WATCH_CLEAR_LAG_MS), false);
 }
 
 

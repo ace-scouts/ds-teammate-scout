@@ -886,6 +886,11 @@ const WATCH_CLEAR_LAG_MS = 60000;     // roster kept, marked stale,
 const WATCH_GUARD_STALE_MS = 120000;  // established roster expires
                                       // with no confirming read this
                                       // long (never stale-forever)
+const WATCH_OCR_STALL_MS = 25000;     // a watch OCR pass running
+                                      // longer than this is hung
+                                      // (live passes run ~0.5s; first
+                                      // worker load is the slow case
+                                      // and still lands well under)
 /* OCR bounding boxes: TWO boxes, one per team panel, OCR'd
  * separately — box identity IS the team assignment, re-derived on
  * every read (players can switch teams; the host controls lobby
@@ -1539,6 +1544,24 @@ function watchRosterDecision(prevKey, groups, selfName, boxTeams = false,
     action: key === prevKey ? "unchanged" : "apply",
     reason: null, key, teams, names, selfName,
   };
+}
+function watchOcrStalled(w, nowMs) {
+  // Watchdog predicate: a pass still marked busy past the stall
+  // budget is hung (worker wedged, promise never settling). The
+  // frame loop checks this every tick, so a hung pass cannot
+  // freeze the roster forever (promised Dec 28, 2026).
+  return Boolean(w && w.ocrBusy && w.ocrStartedAt &&
+    nowMs - w.ocrStartedAt >= WATCH_OCR_STALL_MS);
+}
+function watchStaleExpired(w, nowMs) {
+  // Stale-clear enforcement for the frame loop: the setTimeout
+  // that normally clears a stale roster throttles in a hidden
+  // tab, so the frame-driven loop (which does not throttle)
+  // also checks whether the clear lag has run out.
+  return Boolean(w && w.hasRoster && w.guard &&
+    w.guard.staleSince !== null &&
+    w.guard.staleSince !== undefined &&
+    nowMs - w.guard.staleSince >= WATCH_CLEAR_LAG_MS);
 }
 function createWatchGuard() {
   return { appliedTeams: null, appliedKey: null, appliedAt: null,
@@ -4608,8 +4631,47 @@ if (typeof document !== "undefined") {
     }
   }
   function maybeWatchOcr(w) {
-    if (watchState !== w || w.ocrBusy) return;
+    if (watchState !== w) return;
     const now = Date.now();
+    if (watchStaleExpired(w, now)) {
+      // Clear lag ran out while the tab was backgrounded and the
+      // stale timer was throttled; enforce it from the frame loop.
+      if (w.staleTimer) clearTimeout(w.staleTimer);
+      w.guard = createWatchGuard();
+      w.hasRoster = false;
+      w.appliedKey = null;
+      w.sessionId = null;
+      roster.clear();
+      rosterSource = "none";
+      setScreenScanStatus(
+        "👁 Watching — stale roster cleared. Join or host a " +
+        "Direct Strike lobby and it will appear here.");
+    }
+    if (w.ocrBusy) {
+      if (!watchOcrStalled(w, now)) return;
+      // Hung OCR pass: abandon it. Bumping the generation makes
+      // its late resolution a no-op, and terminating the shared
+      // worker is what actually unwedges the queue — a fresh
+      // pass on the same hung worker would just line up behind
+      // it. Next tick retries with a new worker.
+      console.warn("[screen-watch] OCR pass stalled >" +
+        `${WATCH_OCR_STALL_MS}ms; watchdog restarting worker`);
+      w.ocrGeneration = (w.ocrGeneration || 0) + 1;
+      w.ocrBusy = false;
+      w.ocrStartedAt = 0;
+      w.lastOcrAt = 0;
+      w.lastSignatures = null;
+      const hung = tesseractWorkerPromise;
+      tesseractWorkerPromise = null;
+      if (hung) {
+        hung.then((worker) => worker.terminate())
+          .catch(() => {});
+      }
+      setScreenScanStatus(
+        "👁 Watching — OCR stalled, restarted it. " +
+        "Re-reading the lobby…");
+      return;
+    }
     if (now - w.lastCheckAt < WATCH_FRAME_INTERVAL_MS) return;
     w.lastCheckAt = now;
     if (!w.video.videoWidth) return;
@@ -4636,6 +4698,7 @@ if (typeof document !== "undefined") {
       w.boxTexts[i] === undefined);
     w.ocrBusy = true;
     w.ocrStartedAt = Date.now();
+    const ocrGeneration = w.ocrGeneration || 0;
     console.debug("[screen-watch] OCR boxes",
                   toOcr.map((b) => b ? "ocr" : "cached").join("/"),
                   forced ? "(forced re-check)" : "(frame changed)");
@@ -4658,7 +4721,8 @@ if (typeof document !== "undefined") {
       }
       return texts;
     })().then((texts) => {
-      if (watchState !== w) return;
+      if (watchState !== w ||
+          (w.ocrGeneration || 0) !== ocrGeneration) return;
       w.boxTexts = texts;
       w.lastSignatures = signatures;
       w.lastOcrAt = Date.now();
@@ -4666,7 +4730,8 @@ if (typeof document !== "undefined") {
       w.ocrErrors = 0;
       applyWatchOcrText(w, texts, Boolean(regions));
     }).catch((e) => {
-      if (watchState !== w) return;
+      if (watchState !== w ||
+          (w.ocrGeneration || 0) !== ocrGeneration) return;
       w.ocrErrors += 1;
       console.warn("[screen-watch] OCR failed", e);
       const detail = `${(e && e.name) || "Error"}: ${(e && e.message) || e}`;
@@ -4678,7 +4743,13 @@ if (typeof document !== "undefined") {
         setScreenScanStatus(
           `👁 Watching — OCR hiccup (${detail}), retrying…`);
       }
-    }).finally(() => { w.ocrBusy = false; });
+    }).finally(() => {
+      // A watchdog-abandoned pass must not clear the busy flag
+      // of the retry that replaced it.
+      if ((w.ocrGeneration || 0) === ocrGeneration) {
+        w.ocrBusy = false;
+      }
+    });
   }
   function watchLoop(w) {
     if (w.video.requestVideoFrameCallback) {
@@ -4815,7 +4886,8 @@ if (typeof document !== "undefined") {
     const w = {
       stream, video, lastSignatures: null, boxTexts: [null, null],
       lastCheckAt: 0,
-      lastOcrAt: 0, ocrBusy: false, ocrErrors: 0, appliedKey: null,
+      lastOcrAt: 0, ocrBusy: false, ocrErrors: 0, ocrGeneration: 0,
+      appliedKey: null,
       hasRoster: false, sessionId: null, lastAction: null,
       guard: createWatchGuard(),
       rvfcId: null, timerId: null,
@@ -5269,7 +5341,8 @@ if (typeof module !== "undefined" && module.exports) {
     frameChanged, orientOcrTeams, watchRosterDecision,
     createWatchGuard, guardWatchDecision, mergeEstablishedNames,
     WATCH_SHRINK_CONFIRM_READS,
-    WATCH_GUARD_STALE_MS, WATCH_CLEAR_LAG_MS,
+    WATCH_GUARD_STALE_MS, WATCH_CLEAR_LAG_MS, WATCH_OCR_STALL_MS,
+    watchOcrStalled, watchStaleExpired,
     ocrNameMatches, isOcrFragmentName, isOcrChromeFuzzy, trimNamesToCap, slotsFromBoxText, slotsFromBoxTexts,
     teamsFromSlots, slotTransition, lobbyFingerprint,
     recordHopHistory, HOP_HISTORY_CAP, HOP_HISTORY_EXPIRE_MS,
