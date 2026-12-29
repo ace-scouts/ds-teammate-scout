@@ -2086,11 +2086,39 @@ function chooseBoxOcrText(slotText, boxText, selfName = "") {
   if (hasSelf(boxNames) && !hasSelf(slotNames)) return boxText;
   return slotText;
 }
+function clanOnlyLinePos(text) {
+  // Line index of a clan-tag-only line ("<CO19> )"), or -1.
+  const lines = String(text || "").split(/\r?\n/);
+  return lines.findIndex((l) =>
+    /^<[^>]{1,12}>\s*\)?$/.test(l.trim()));
+}
 function teamsFromBoxTexts(texts, selfName = "") {
   // [team1BoxText, team2BoxText] -> [team1Names, team2Names].
   // Box identity is the team assignment, every read, no caching.
-  return [namesFromBoxText(texts && texts[0], selfName),
-          namesFromBoxText(texts && texts[1], selfName)];
+  const teams = [namesFromBoxText(texts && texts[0], selfName),
+                 namesFromBoxText(texts && texts[1], selfName)];
+  // Self-clan inference (Dec 28 live, twice): Jonas's own row
+  // OCRs as only "<CO19> )" — name glyphs never read, slot or
+  // box — while everyone else reads clean, so every pass went
+  // self-absent/no-lobby and the roster never applied. When
+  // self is absent from both boxes and exactly one box has a
+  // clan-only line with room under the 3-slot cap, that slot
+  // is self. Two clan-only boxes = ambiguous, no inference.
+  const self = String(selfName || "").toLowerCase();
+  if (self && !teams.flat().some(
+        (n) => stripClan(n).toLowerCase() === self)) {
+    const pos = [clanOnlyLinePos(texts && texts[0]),
+                 clanOnlyLinePos(texts && texts[1])];
+    const hits = pos.map((p, i) => p >= 0 && teams[i].length < 3)
+      .flatMap((ok, i) => ok ? [i] : []);
+    if (hits.length === 1) {
+      const i = hits[0];
+      const at = Math.min(pos[i], teams[i].length);
+      teams[i] = [...teams[i].slice(0, at),
+                  selfName, ...teams[i].slice(at)];
+    }
+  }
+  return teams;
 }
 function boxOccupancyFromTexts(texts) {
   // EMPTY / A.I. slot counts per team box (Josh's idea, Dec 23

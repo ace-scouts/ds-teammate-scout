@@ -784,6 +784,21 @@ assert.deepStrictEqual(app.extractNamesFromOcr(
   assert.strictEqual(app.chooseBoxOcrText(
     "Potato", "Potato\nOguriCap", "jonas"),
     "Potato\nOguriCap");
+  // Dec 28 live again: Jonas row reads only "<CO19> )" in slot
+  // AND box text; orion/ColSanders/Bennystoops read clean.
+  // Clan-only slot in exactly one box, self absent = self.
+  assert.deepStrictEqual(app.teamsFromBoxTexts(
+    ["<CO19> )\norion\nColSanders",
+     "Bennystoops\nEMPTY\nEMPTY"], "jonas"),
+    [["jonas", "orion", "ColSanders"], ["Bennystoops"]]);
+  // Clan-only lines in both boxes: ambiguous, no inference.
+  assert.deepStrictEqual(app.teamsFromBoxTexts(
+    ["<CO19> )\norion", "<XYZ> )\nBennystoops"], "jonas"),
+    [["orion"], ["Bennystoops"]]);
+  // Self already read: no inference, no duplicate.
+  assert.deepStrictEqual(app.teamsFromBoxTexts(
+    ["Jonas (Host)\n<CO19> )\norion", "EMPTY"], "jonas"),
+    [["Jonas", "orion"], []]);
 }
 
 
